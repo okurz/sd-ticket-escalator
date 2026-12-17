@@ -21,8 +21,10 @@ pub struct ServiceDeskConfig {
     pub base_url: String,
     pub service_desk_id: u64,
     pub token_file: PathBuf,
+    pub acting_account: String,
     pub included_reporters: Vec<String>,
     pub included_organizations: Vec<String>,
+    pub exclude_statuses: Vec<String>,
 }
 
 impl Default for ServiceDeskConfig {
@@ -31,8 +33,14 @@ impl Default for ServiceDeskConfig {
             base_url: "https://sd.example.com".to_owned(),
             service_desk_id: 1,
             token_file: PathBuf::from("~/.config/sd-ticket-escalator/token"),
+            acting_account: "bot@example.com".to_owned(),
             included_reporters: Vec::new(),
             included_organizations: Vec::new(),
+            exclude_statuses: vec![
+                "Canceled".to_owned(),
+                "Closed".to_owned(),
+                "Resolved".to_owned(),
+            ],
         }
     }
 }
@@ -49,8 +57,11 @@ pub struct EscalationConfig {
     pub live: bool,
     pub threshold_days: u32,
     pub business_days: bool,
+    pub threshold_days_by_impact: BTreeMap<String, u32>,
+    pub threshold_days_by_urgency: BTreeMap<String, u32>,
     pub linked_ticket_offset_days: u32,
     pub chat_nudge_offset_days: u32,
+    pub linked_ticket: LinkedTicketConfig,
 }
 
 impl Default for EscalationConfig {
@@ -59,8 +70,47 @@ impl Default for EscalationConfig {
             live: false,
             threshold_days: 3,
             business_days: true,
+            threshold_days_by_impact: BTreeMap::from([
+                ("High".to_owned(), 2),
+                ("Medium".to_owned(), 3),
+                ("Low".to_owned(), 5),
+            ]),
+            threshold_days_by_urgency: BTreeMap::from([
+                ("High".to_owned(), 2),
+                ("Medium".to_owned(), 3),
+                ("Low".to_owned(), 5),
+            ]),
             linked_ticket_offset_days: 5,
             chat_nudge_offset_days: 10,
+            linked_ticket: LinkedTicketConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinkedTicketConfig {
+    pub request_type_id: Option<String>,
+    pub skip_low_impact: bool,
+    pub impact_upgrade: BTreeMap<String, String>,
+    pub urgency_upgrade: BTreeMap<String, String>,
+}
+
+impl Default for LinkedTicketConfig {
+    fn default() -> Self {
+        Self {
+            request_type_id: None,
+            skip_low_impact: true,
+            impact_upgrade: BTreeMap::from([
+                ("Low".to_owned(), "Medium".to_owned()),
+                ("Medium".to_owned(), "High".to_owned()),
+                ("High".to_owned(), "High".to_owned()),
+            ]),
+            urgency_upgrade: BTreeMap::from([
+                ("Low".to_owned(), "Medium".to_owned()),
+                ("Medium".to_owned(), "High".to_owned()),
+                ("High".to_owned(), "High".to_owned()),
+            ]),
         }
     }
 }
@@ -204,6 +254,7 @@ mod tests {
             config.service_desk.token_file,
             PathBuf::from("~/.config/sd-ticket-escalator/token")
         );
+        assert_eq!(config.service_desk.acting_account, "bot@example.com");
         assert!(config.service_desk.included_reporters.is_empty());
         assert!(config.service_desk.included_organizations.is_empty());
         assert!(!config.escalation.live);
@@ -294,5 +345,13 @@ mod tests {
         let config = Config::default();
         assert!(config.service_desk.token_path().is_ok());
         assert!(config.runtime.state_path().is_ok());
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        assert_eq!(example.service_desk.service_desk_id, 1);
+        assert!(!example.escalation.live);
+        assert_eq!(example.escalation.chat_nudge_offset_days, 10);
     }
 }

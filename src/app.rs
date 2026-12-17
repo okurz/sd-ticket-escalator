@@ -1,0 +1,343 @@
+use std::fs;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+
+use crate::cli::{Cli, Command};
+use crate::config::Config;
+use crate::digest::render_digest;
+use crate::notifier::{Notifier, build_notifier};
+use crate::planner::{execute_action, plan_requests};
+use crate::sd::{HttpServiceDeskClient, ServiceDeskApi, UreqTransport};
+use crate::state::State;
+
+pub fn run(cli: Cli, config: Config) -> Result<()> {
+    let dry_run = cli.dry_run(&config);
+    let token = load_token(&config)?;
+    let transport = UreqTransport::new(token);
+    let api = HttpServiceDeskClient::new(
+        config.service_desk.base_url.clone(),
+        config.service_desk.service_desk_id,
+        transport,
+    );
+    let now_ms = Utc::now().timestamp_millis();
+    let state_path = config.runtime.state_path()?;
+    let mut state = State::load(&state_path)?;
+    let notifier = if cli.command == Command::Run && !dry_run {
+        Some(build_notifier(&config.notifications)?)
+    } else {
+        None
+    };
+    let output = execute_with_api(
+        &api,
+        notifier.as_deref(),
+        cli.command,
+        dry_run,
+        &config,
+        &mut state,
+        now_ms,
+    )?;
+    print!("{output}");
+    if cli.command == Command::Run && !dry_run {
+        state.save(&state_path)?;
+    }
+    Ok(())
+}
+
+pub fn load_token(config: &Config) -> Result<String> {
+    let path = config.service_desk.token_path()?;
+    let token = fs::read_to_string(&path)
+        .with_context(|| format!("reading token file {}", path.display()))?;
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("token file {} is empty", path.display());
+    }
+    Ok(token.to_owned())
+}
+
+pub fn execute_with_api(
+    api: &dyn ServiceDeskApi,
+    notifier: Option<&dyn Notifier>,
+    command: Command,
+    dry_run: bool,
+    config: &Config,
+    state: &mut State,
+    now_ms: i64,
+) -> Result<String> {
+    let assessments = plan_requests(api, config, state, now_ms)?;
+    match command {
+        Command::Audit => Ok(assessments
+            .iter()
+            .map(|assessment| format!("{}\n", assessment.summary_line()))
+            .collect()),
+        Command::Run => {
+            let mut output = String::new();
+            if dry_run {
+                for assessment in &assessments {
+                    match &assessment.next_action {
+                        Some(action) => output.push_str(&format!(
+                            "DRY-RUN {}: {}\n",
+                            action.stage_label(),
+                            assessment.summary_line()
+                        )),
+                        None => output.push_str(&format!(
+                            "DRY-RUN no action: {}\n",
+                            assessment.summary_line()
+                        )),
+                    }
+                }
+                return Ok(output);
+            }
+            let notifier = notifier.context("live run requires a notifier")?;
+            for assessment in &assessments {
+                if let Some(action) = &assessment.next_action {
+                    execute_action(api, notifier, state, action, now_ms).with_context(|| {
+                        format!(
+                            "executing {} for {}",
+                            action.stage_label(),
+                            action.request_key()
+                        )
+                    })?;
+                    output.push_str(&format!(
+                        "LIVE {}: {}\n",
+                        action.stage_label(),
+                        assessment.summary_line()
+                    ));
+                } else {
+                    output.push_str(&format!("{}\n", assessment.summary_line()));
+                }
+            }
+            Ok(output)
+        }
+        Command::Digest => Ok(render_digest(&assessments)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::sd::{
+        ApiTimestamp, ApiUser, Comment, CreateRequestPayload, CreatedRequest, CurrentStatus,
+        Request, RequestField, RequestTypeField,
+    };
+
+    struct MockApi {
+        requests: Vec<Request>,
+        comments: HashMap<String, Vec<Comment>>,
+        added_comments: RefCell<Vec<(String, String)>>,
+    }
+
+    impl ServiceDeskApi for MockApi {
+        fn list_requests(&self) -> Result<Vec<Request>> {
+            Ok(self.requests.clone())
+        }
+
+        fn list_comments(&self, request_key: &str) -> Result<Vec<Comment>> {
+            Ok(self.comments.get(request_key).cloned().unwrap_or_default())
+        }
+
+        fn get_request_type_fields(&self, _request_type_id: &str) -> Result<Vec<RequestTypeField>> {
+            Ok(Vec::new())
+        }
+
+        fn add_comment(&self, request_key: &str, body: &str) -> Result<()> {
+            self.added_comments
+                .borrow_mut()
+                .push((request_key.to_owned(), body.to_owned()));
+            Ok(())
+        }
+
+        fn create_request(&self, _payload: &CreateRequestPayload) -> Result<CreatedRequest> {
+            Ok(CreatedRequest {
+                issue_key: "SD-99".to_owned(),
+            })
+        }
+    }
+
+    struct MockNotifier;
+
+    impl Notifier for MockNotifier {
+        fn send(&self, _target: Option<&str>, _message: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn request(key: &str, created_ms: i64) -> Request {
+        Request {
+            key: key.to_owned(),
+            request_type_id: "18".to_owned(),
+            service_desk_id: "1".to_owned(),
+            created_date: ApiTimestamp {
+                epoch_millis: Some(created_ms),
+                iso8601: String::new(),
+            },
+            current_status: CurrentStatus {
+                status: "Waiting for support".to_owned(),
+            },
+            reporter: ApiUser {
+                name: "requester@example.com".to_owned(),
+                email_address: "requester@example.com".to_owned(),
+                display_name: "Requester".to_owned(),
+                ..ApiUser::default()
+            },
+            request_field_values: vec![
+                RequestField {
+                    field_id: "summary".to_owned(),
+                    label: "Summary".to_owned(),
+                    value: serde_json::json!("Help needed"),
+                },
+                RequestField {
+                    field_id: "components".to_owned(),
+                    label: "Select a system".to_owned(),
+                    value: serde_json::json!([{"id": "10005", "name": "Email"}]),
+                },
+                RequestField {
+                    field_id: "customfield_10202".to_owned(),
+                    label: "Impact".to_owned(),
+                    value: serde_json::json!({"value": "Medium"}),
+                },
+                RequestField {
+                    field_id: "customfield_10208".to_owned(),
+                    label: "Urgency".to_owned(),
+                    value: serde_json::json!({"value": "Medium"}),
+                },
+            ],
+        }
+    }
+
+    fn config() -> Config {
+        let mut config = Config::default();
+        config.escalation.business_days = false;
+        config.runtime.timezone = "UTC".to_owned();
+        config
+    }
+
+    #[test]
+    fn audit_prints_every_open_request() {
+        let api = MockApi {
+            requests: vec![request("SD-1", 0), request("SD-2", 0)],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut state = State::default();
+        let output = execute_with_api(
+            &api,
+            None,
+            Command::Audit,
+            true,
+            &config(),
+            &mut state,
+            10_000_000_000,
+        )
+        .unwrap();
+        assert!(output.contains("SD-1"));
+        assert!(output.contains("SD-2"));
+        assert!(output.contains("state=never answered"));
+    }
+
+    #[test]
+    fn run_dry_run_prints_plan_without_writes_or_state() {
+        let api = MockApi {
+            requests: vec![request("SD-1", 0)],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut state = State::default();
+        let output = execute_with_api(
+            &api,
+            None,
+            Command::Run,
+            true,
+            &config(),
+            &mut state,
+            10_000_000_000,
+        )
+        .unwrap();
+        assert!(output.contains("DRY-RUN reminder comment: SD-1"));
+        assert!(api.added_comments.borrow().is_empty());
+        assert!(state.requests.is_empty());
+    }
+
+    #[test]
+    fn live_run_requires_notifier_and_executes() {
+        let api = MockApi {
+            requests: vec![request("SD-1", 0)],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut state = State::default();
+        assert!(
+            execute_with_api(
+                &api,
+                None,
+                Command::Run,
+                false,
+                &config(),
+                &mut state,
+                10_000_000_000,
+            )
+            .is_err()
+        );
+        let notifier = MockNotifier;
+        let output = execute_with_api(
+            &api,
+            Some(&notifier),
+            Command::Run,
+            false,
+            &config(),
+            &mut state,
+            10_000_000_000,
+        )
+        .unwrap();
+        assert!(output.contains("LIVE reminder comment: SD-1"));
+        assert_eq!(api.added_comments.borrow().len(), 1);
+        assert_eq!(
+            state.requests["SD-1"].reminder_sent_at_ms,
+            Some(10_000_000_000)
+        );
+    }
+
+    #[test]
+    fn digest_command_renders_markdown() {
+        let api = MockApi {
+            requests: vec![request("SD-1", 0)],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut state = State::default();
+        let output = execute_with_api(
+            &api,
+            None,
+            Command::Digest,
+            true,
+            &config(),
+            &mut state,
+            10_000_000_000,
+        )
+        .unwrap();
+        assert!(output.starts_with("# SD ticket escalator weekly digest"));
+        assert!(output.contains("### requester@example.com"));
+        assert!(output.contains("### Email"));
+    }
+
+    #[test]
+    fn load_token_requires_non_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let mut config = Config::default();
+        config.service_desk.token_file = missing;
+        assert!(load_token(&config).is_err());
+        let empty = dir.path().join("empty");
+        fs::write(&empty, " \n").unwrap();
+        config.service_desk.token_file = empty;
+        assert!(load_token(&config).is_err());
+        let valid = dir.path().join("valid");
+        fs::write(&valid, "token-value\n").unwrap();
+        config.service_desk.token_file = valid;
+        assert_eq!(load_token(&config).unwrap(), "token-value");
+    }
+}

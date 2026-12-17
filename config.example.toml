@@ -1,0 +1,59 @@
+# Local override: copy to ~/.config/sd-ticket-escalator/config.toml and keep it
+# untracked. Adjust values for your Service Desk instance.
+[service_desk]
+base_url = "https://sd.example.com"
+service_desk_id = 1
+token_file = "~/.config/sd-ticket-escalator/token"
+acting_account = "bot@example.com"
+included_reporters = []
+included_organizations = []
+exclude_statuses = ["Canceled", "Closed", "Resolved"]
+
+[escalation]
+live = false
+threshold_days = 3
+business_days = true
+linked_ticket_offset_days = 5
+chat_nudge_offset_days = 10
+
+[escalation.threshold_days_by_impact]
+High = 2
+Medium = 3
+Low = 5
+
+[escalation.threshold_days_by_urgency]
+High = 2
+Medium = 3
+Low = 5
+
+[escalation.linked_ticket]
+skip_low_impact = true
+
+[escalation.linked_ticket.impact_upgrade]
+Low = "Medium"
+Medium = "High"
+High = "High"
+
+[escalation.linked_ticket.urgency_upgrade]
+Low = "Medium"
+Medium = "High"
+High = "High"
+
+[notifications]
+backend = "slack_webhook"
+
+[notifications.team_channels]
+# Email = "https://hooks.slack.com/services/..."
+# default = "https://hooks.slack.com/services/..."
+
+[notifications.slack]
+# webhook_url = "https://hooks.slack.com/services/..."
+
+[notifications.email]
+smtp_host = "localhost"
+smtp_port = 25
+# from_address = "sd-ticket-escalator@example.test"
+
+[runtime]
+timezone = "Europe/Berlin"
+state_file = "~/.local/state/sd-ticket-escalator/state.json"
