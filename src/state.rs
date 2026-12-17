@@ -9,6 +9,23 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct State {
     pub requests: BTreeMap<String, RequestStateRecord>,
+    pub events: Vec<ReminderEvent>,
+    pub last_process_comment_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReminderEvent {
+    pub timestamp_ms: i64,
+    pub request_key: String,
+    pub url: String,
+    pub classification: String,
+    pub age_days: u32,
+    pub threshold_days: u32,
+    pub impact: Option<String>,
+    pub urgency: Option<String>,
+    pub teams: Vec<String>,
+    pub requester: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -42,6 +59,26 @@ impl State {
     pub fn record_mut(&mut self, request_key: &str) -> &mut RequestStateRecord {
         self.requests.entry(request_key.to_owned()).or_default()
     }
+
+    pub fn record_reminder_event(&mut self, event: ReminderEvent) {
+        if self.events.iter().any(|existing| {
+            existing.request_key == event.request_key && existing.timestamp_ms == event.timestamp_ms
+        }) {
+            return;
+        }
+        self.events.push(event);
+    }
+
+    pub fn pending_process_events(&self) -> Vec<&ReminderEvent> {
+        self.events
+            .iter()
+            .filter(|event| {
+                self.last_process_comment_at_ms
+                    .map(|last| event.timestamp_ms > last)
+                    .unwrap_or(true)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -64,9 +101,27 @@ mod tests {
         let record = state.record_mut("SD-1");
         record.reminder_sent_at_ms = Some(123);
         record.linked_ticket_key = Some("SD-2".to_owned());
+        let event = ReminderEvent {
+            timestamp_ms: 123,
+            request_key: "SD-1".to_owned(),
+            url: "https://sd.example.com/servicedesk/customer/portal/1/SD-1".to_owned(),
+            classification: "never answered".to_owned(),
+            age_days: 5,
+            threshold_days: 3,
+            impact: Some("Medium".to_owned()),
+            urgency: Some("High".to_owned()),
+            teams: vec!["Email".to_owned()],
+            requester: "requester@example.com".to_owned(),
+        };
+        state.record_reminder_event(event.clone());
+        state.record_reminder_event(event.clone());
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.pending_process_events().len(), 1);
         state.save(&path).unwrap();
         let loaded = State::load(&path).unwrap();
         assert_eq!(loaded, state);
+        state.last_process_comment_at_ms = Some(200);
+        assert!(state.pending_process_events().is_empty());
     }
 
     #[test]

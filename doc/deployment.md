@@ -26,6 +26,9 @@ repository.
   the linked ticket is delayed five business days after the reminder and the
   chat nudge ten business days after the reminder. N is scaled by original
   impact/urgency from config.
+- Reminder events are recorded in the local state file and summarized in the
+  digest's process problem section. `process-update` prints the proposed
+  consolidated tracking comment from pending events.
 - In-place priority changes are not performed. The linked reminder ticket uses
   the original request type and components, maps impact/urgency one level
   higher (capped at High), and links back to the original request.

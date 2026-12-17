@@ -15,9 +15,10 @@ request history:
 ## Usage
 
 ```sh
-sd-ticket-escalator audit   # read-only classification and planned actions
-sd-ticket-escalator run     # dry-run by default; --live or config live=true writes
-sd-ticket-escalator digest  # Markdown weekly digest
+sd-ticket-escalator audit          # read-only classification and planned actions
+sd-ticket-escalator run            # dry-run by default; --live or config live=true writes
+sd-ticket-escalator digest         # Markdown weekly digest with process problem instances
+sd-ticket-escalator process-update # proposed consolidated tracking comment from local history
 ```
 
 Global flags: `--config PATH`, `--live`, `--dry-run` (overrides config live

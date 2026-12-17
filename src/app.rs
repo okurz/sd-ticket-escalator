@@ -7,11 +7,20 @@ use crate::cli::{Cli, Command};
 use crate::config::Config;
 use crate::digest::render_digest;
 use crate::notifier::{Notifier, build_notifier};
-use crate::planner::{execute_action, plan_requests};
+use crate::planner::{EscalationAction, execute_action, plan_requests};
 use crate::sd::{HttpServiceDeskClient, ServiceDeskApi, UreqTransport};
-use crate::state::State;
+use crate::state::{ReminderEvent, State};
+use crate::tracking::render_process_update;
 
 pub fn run(cli: Cli, config: Config) -> Result<()> {
+    let state_path = config.runtime.state_path()?;
+    if cli.command == Command::ProcessUpdate {
+        let state = State::load(&state_path)?;
+        let output = render_process_update(&state.pending_process_events())
+            .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
+        print!("{output}");
+        return Ok(());
+    }
     let dry_run = cli.dry_run(&config);
     let token = load_token(&config)?;
     let transport = UreqTransport::new(token);
@@ -21,7 +30,6 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
         transport,
     );
     let now_ms = Utc::now().timestamp_millis();
-    let state_path = config.runtime.state_path()?;
     let mut state = State::load(&state_path)?;
     let notifier = if cli.command == Command::Run && !dry_run {
         Some(build_notifier(&config.notifications)?)
@@ -64,6 +72,11 @@ pub fn execute_with_api(
     state: &mut State,
     now_ms: i64,
 ) -> Result<String> {
+    if command == Command::ProcessUpdate {
+        let output = render_process_update(&state.pending_process_events())
+            .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
+        return Ok(output);
+    }
     let assessments = plan_requests(api, config, state, now_ms)?;
     match command {
         Command::Audit => Ok(assessments
@@ -98,6 +111,20 @@ pub fn execute_with_api(
                             action.request_key()
                         )
                     })?;
+                    if matches!(action, EscalationAction::Reminder { .. }) {
+                        state.record_reminder_event(ReminderEvent {
+                            timestamp_ms: now_ms,
+                            request_key: assessment.request_key.clone(),
+                            url: assessment.url.clone(),
+                            classification: assessment.classification.label().to_owned(),
+                            age_days: assessment.age_days,
+                            threshold_days: assessment.threshold_days,
+                            impact: assessment.impact.clone(),
+                            urgency: assessment.urgency.clone(),
+                            teams: assessment.teams.clone(),
+                            requester: assessment.requester.clone(),
+                        });
+                    }
                     output.push_str(&format!(
                         "LIVE {}: {}\n",
                         action.stage_label(),
@@ -110,6 +137,7 @@ pub fn execute_with_api(
             Ok(output)
         }
         Command::Digest => Ok(render_digest(&assessments)),
+        Command::ProcessUpdate => unreachable!("handled before planning"),
     }
 }
 
@@ -302,6 +330,45 @@ mod tests {
         assert_eq!(
             state.requests["SD-1"].reminder_sent_at_ms,
             Some(10_000_000_000)
+        );
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0].request_key, "SD-1");
+        assert_eq!(state.events[0].classification, "never answered");
+    }
+
+    #[test]
+    fn process_update_command_prints_pending_events() {
+        let api = MockApi {
+            requests: vec![],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut state = State::default();
+        state.record_reminder_event(crate::state::ReminderEvent {
+            timestamp_ms: 1_797_505_017_000,
+            request_key: "SD-1".to_owned(),
+            url: "https://sd.example.com/servicedesk/customer/portal/1/SD-1".to_owned(),
+            classification: "never answered".to_owned(),
+            age_days: 5,
+            threshold_days: 3,
+            impact: Some("Medium".to_owned()),
+            urgency: Some("High".to_owned()),
+            teams: vec!["Email".to_owned()],
+            requester: "requester@example.com".to_owned(),
+        });
+        let output = execute_with_api(
+            &api,
+            None,
+            Command::ProcessUpdate,
+            true,
+            &config(),
+            &mut state,
+            10_000_000_000,
+        )
+        .unwrap();
+        assert!(output.contains("Total: 1"));
+        assert!(
+            output.contains("[SD-1|https://sd.example.com/servicedesk/customer/portal/1/SD-1]")
         );
     }
 

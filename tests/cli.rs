@@ -28,6 +28,7 @@ fn help_lists_commands_and_mode_flags() {
     assert!(text.contains("audit"));
     assert!(text.contains("run"));
     assert!(text.contains("digest"));
+    assert!(text.contains("process-update"));
     assert!(text.contains("--live"));
     assert!(text.contains("--dry-run"));
 }

@@ -30,6 +30,8 @@ pub enum Command {
     Run,
     /// Build the weekly requester and team digest
     Digest,
+    /// Print the proposed consolidated SD tracking comment from local history
+    ProcessUpdate,
 }
 
 impl Command {
@@ -38,6 +40,7 @@ impl Command {
             Self::Audit => "audit",
             Self::Run => "run",
             Self::Digest => "digest",
+            Self::ProcessUpdate => "process-update",
         }
     }
 }

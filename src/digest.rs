@@ -52,6 +52,39 @@ pub fn render_digest(assessments: &[RequestAssessment]) -> String {
             ));
         }
     }
+
+    let process_instances: Vec<&RequestAssessment> = assessments
+        .iter()
+        .filter(|assessment| {
+            assessment.reminder_sent
+                || matches!(
+                    assessment.next_action,
+                    Some(EscalationAction::Reminder { .. })
+                )
+        })
+        .collect();
+    if !process_instances.is_empty() {
+        output.push_str("\n## Process problem instances\n");
+        for assessment in process_instances {
+            let teams = if assessment.teams.is_empty() {
+                "unassigned".to_owned()
+            } else {
+                assessment.teams.join(", ")
+            };
+            output.push_str(&format!(
+                "- [{}]({}): state={}, age={} days, threshold={} days, impact={}, urgency={}, teams={}, requester={}\n",
+                assessment.request_key,
+                assessment.url,
+                assessment.classification.label(),
+                assessment.age_days,
+                assessment.threshold_days,
+                assessment.impact.as_deref().unwrap_or("unknown"),
+                assessment.urgency.as_deref().unwrap_or("unknown"),
+                teams,
+                assessment.requester
+            ));
+        }
+    }
     output
 }
 
@@ -88,6 +121,8 @@ mod tests {
             url: format!("https://sd.example.com/servicedesk/customer/portal/1/{key}"),
             requester: requester.to_owned(),
             teams: teams.into_iter().map(str::to_owned).collect(),
+            impact: Some("Medium".to_owned()),
+            urgency: Some("High".to_owned()),
             classification,
             age_days: 5,
             threshold_days: 3,
@@ -147,5 +182,33 @@ mod tests {
         let digest = render_digest(&assessments);
         assert!(digest.contains("### unassigned"));
         assert!(digest.contains("state=IT owes a reply"));
+    }
+
+    #[test]
+    fn digest_lists_process_problem_instances() {
+        let mut reminder = assessment(
+            "SD-1",
+            "alice@example.com",
+            vec!["Email"],
+            Classification::NeverAnswered,
+        );
+        reminder.next_action = Some(EscalationAction::Reminder {
+            request_key: "SD-1".to_owned(),
+            body: "reminder".to_owned(),
+        });
+        let mut waiting = assessment(
+            "SD-2",
+            "bob@example.com",
+            vec!["Email"],
+            Classification::WaitingOnRequester,
+        );
+        waiting.reminder_sent = true;
+        let digest = render_digest(&[reminder, waiting]);
+        assert!(digest.contains("## Process problem instances"));
+        let section = digest.split("## Process problem instances").nth(1).unwrap();
+        assert!(section.contains("SD-1"));
+        assert!(section.contains("SD-2"));
+        assert!(section.contains("impact=Medium"));
+        assert!(section.contains("urgency=High"));
     }
 }
