@@ -1,0 +1,8 @@
+[Unit]
+Description=SD ticket escalator weekly digest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sd-ticket-escalator --config %h/.config/sd-ticket-escalator/config.toml digest

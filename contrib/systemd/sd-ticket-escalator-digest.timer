@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly SD ticket escalator digest
+
+[Timer]
+OnCalendar=Mon 08:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

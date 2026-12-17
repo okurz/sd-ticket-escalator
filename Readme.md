@@ -3,18 +3,46 @@
 Audits Service Desk requests and escalates requests that stay without a
 substantive reply, without turning SD into a spam channel.
 
-The tool is planned as a Rust CLI: a read-only daily audit classifies every
-visible open request from its public comment stream, and later opt-in steps
-escalate the same request with one reminder, a priority raise, and a chat nudge
-instead of creating duplicate tickets.
+The tool classifies active requests from their public comment stream, ignores
+triage notices and internal notes, and plans an escalation ladder on the same
+request history:
+
+1. Reminder comment at N days (N configured and scaled by impact/urgency).
+2. Linked higher-priority reminder ticket at N+5 days.
+3. Chat nudge at N+10 days.
+4. Weekly digest grouped by requester and team.
+
+## Usage
+
+```sh
+sd-ticket-escalator audit   # read-only classification and planned actions
+sd-ticket-escalator run     # dry-run by default; --live or config live=true writes
+sd-ticket-escalator digest  # Markdown weekly digest
+```
+
+Global flags: `--config PATH`, `--live`, `--dry-run` (overrides config live
+mode). `audit` and `digest` are always read-only.
+
+## Configuration
+
+Copy `config.example.toml` to `~/.config/sd-ticket-escalator/config.toml`
+(keep the local override untracked) and adjust host, accounts, token path and
+notification settings. Default paths: config
+`~/.config/sd-ticket-escalator/config.toml`, token
+`~/.config/sd-ticket-escalator/token` (mode `600`), state
+`~/.local/state/sd-ticket-escalator/state.json`.
+
+Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
+channel, with per-team destination mapping. Deployment and systemd user timer
+examples are in `doc/deployment.md` and `contrib/systemd/`.
 
 ## Development
 
-Run `make help` for the available targets.
+Run `make help` for available targets.
 
 ```sh
-make test       # tests and style checks
-make checkstyle # formatting, Clippy, lockfile check
-make tidy       # format and apply Clippy fixes
+make test        # tests and style checks
+make checkstyle  # formatting, Clippy, lockfile check
+make tidy        # format and apply Clippy fixes
 make setup-hooks # install pre-commit hooks
 ```
