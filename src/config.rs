@@ -1,0 +1,298 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub service_desk: ServiceDeskConfig,
+    pub escalation: EscalationConfig,
+    pub notifications: NotificationsConfig,
+    pub runtime: RuntimeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceDeskConfig {
+    pub base_url: String,
+    pub service_desk_id: u64,
+    pub token_file: PathBuf,
+    pub included_reporters: Vec<String>,
+    pub included_organizations: Vec<String>,
+}
+
+impl Default for ServiceDeskConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://sd.example.com".to_owned(),
+            service_desk_id: 1,
+            token_file: PathBuf::from("~/.config/sd-ticket-escalator/token"),
+            included_reporters: Vec::new(),
+            included_organizations: Vec::new(),
+        }
+    }
+}
+
+impl ServiceDeskConfig {
+    pub fn token_path(&self) -> Result<PathBuf> {
+        expand_tilde(&self.token_file)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EscalationConfig {
+    pub live: bool,
+    pub threshold_days: u32,
+    pub business_days: bool,
+    pub linked_ticket_offset_days: u32,
+    pub chat_nudge_offset_days: u32,
+}
+
+impl Default for EscalationConfig {
+    fn default() -> Self {
+        Self {
+            live: false,
+            threshold_days: 3,
+            business_days: true,
+            linked_ticket_offset_days: 5,
+            chat_nudge_offset_days: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsConfig {
+    pub backend: NotificationBackend,
+    pub team_channels: BTreeMap<String, String>,
+    pub slack: SlackConfig,
+    pub email: EmailConfig,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            backend: NotificationBackend::SlackWebhook,
+            team_channels: BTreeMap::new(),
+            slack: SlackConfig::default(),
+            email: EmailConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationBackend {
+    SlackWebhook,
+    Email,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlackConfig {
+    pub webhook_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmailConfig {
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub from_address: Option<String>,
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            smtp_host: "localhost".to_owned(),
+            smtp_port: 25,
+            from_address: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeConfig {
+    pub timezone: String,
+    pub state_file: PathBuf,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            timezone: "Europe/Berlin".to_owned(),
+            state_file: PathBuf::from("~/.local/state/sd-ticket-escalator/state.json"),
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn state_path(&self) -> Result<PathBuf> {
+        expand_tilde(&self.state_file)
+    }
+}
+
+impl Config {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        match path {
+            Some(path) => Self::from_file(&expand_tilde(path)?),
+            None => {
+                let path = default_config_path()?;
+                if path.exists() {
+                    Self::from_file(&path)
+                } else {
+                    Ok(Self::default())
+                }
+            }
+        }
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        let config = toml::from_str(&content)
+            .with_context(|| format!("parsing config {}", path.display()))?;
+        Ok(config)
+    }
+}
+
+pub fn default_config_path() -> Result<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("sd-ticket-escalator/config.toml"));
+    }
+    Ok(home_dir()?.join(".config/sd-ticket-escalator/config.toml"))
+}
+
+fn expand_tilde(path: &Path) -> Result<PathBuf> {
+    if path.strip_prefix("~").is_ok() {
+        return Ok(expand_tilde_with_home(path, &home_dir()?));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn expand_tilde_with_home(path: &Path, home: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .context("HOME environment variable is not set")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn defaults_match_settled_decisions() {
+        let config = Config::default();
+        assert_eq!(config.service_desk.base_url, "https://sd.example.com");
+        assert_eq!(config.service_desk.service_desk_id, 1);
+        assert_eq!(
+            config.service_desk.token_file,
+            PathBuf::from("~/.config/sd-ticket-escalator/token")
+        );
+        assert!(config.service_desk.included_reporters.is_empty());
+        assert!(config.service_desk.included_organizations.is_empty());
+        assert!(!config.escalation.live);
+        assert_eq!(config.escalation.threshold_days, 3);
+        assert!(config.escalation.business_days);
+        assert_eq!(config.escalation.linked_ticket_offset_days, 5);
+        assert_eq!(config.escalation.chat_nudge_offset_days, 10);
+        assert_eq!(
+            config.notifications.backend,
+            NotificationBackend::SlackWebhook
+        );
+        assert_eq!(config.runtime.timezone, "Europe/Berlin");
+    }
+
+    #[test]
+    fn partial_toml_preserves_other_defaults() {
+        let config: Config = toml::from_str(
+            r#"
+                [service_desk]
+                service_desk_id = 42
+
+                [escalation]
+                live = true
+
+                [notifications]
+                backend = "email"
+
+                [notifications.email]
+                smtp_host = "mail.example.test"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.service_desk.service_desk_id, 42);
+        assert_eq!(config.service_desk.base_url, "https://sd.example.com");
+        assert!(config.escalation.live);
+        assert_eq!(config.escalation.threshold_days, 3);
+        assert_eq!(config.notifications.backend, NotificationBackend::Email);
+        assert_eq!(config.notifications.email.smtp_host, "mail.example.test");
+        assert_eq!(config.notifications.email.smtp_port, 25);
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        let result: Result<Config, _> = toml::from_str(
+            r#"
+                [service_desk]
+                unknown_field = true
+            "#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn from_file_reads_config() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[runtime]\ntimezone = \"UTC\"\n").unwrap();
+        let config = Config::from_file(&path).unwrap();
+        assert_eq!(config.runtime.timezone, "UTC");
+        assert_eq!(config.service_desk.service_desk_id, 1);
+    }
+
+    #[test]
+    fn missing_explicit_config_is_an_error() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("missing.toml");
+        assert!(Config::load(Some(&path)).is_err());
+    }
+
+    #[test]
+    fn tilde_paths_expand_against_home() {
+        let expanded = expand_tilde_with_home(
+            Path::new("~/.config/sd-ticket-escalator/token"),
+            Path::new("/home/tester"),
+        );
+        assert_eq!(
+            expanded,
+            PathBuf::from("/home/tester/.config/sd-ticket-escalator/token")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("/etc/config"), Path::new("/home/tester")),
+            PathBuf::from("/etc/config")
+        );
+    }
+
+    #[test]
+    fn token_and_state_paths_are_derived_from_config() {
+        let config = Config::default();
+        assert!(config.service_desk.token_path().is_ok());
+        assert!(config.runtime.state_path().is_ok());
+    }
+}
