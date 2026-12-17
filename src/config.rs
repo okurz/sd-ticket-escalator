@@ -39,6 +39,7 @@ impl Default for ServiceDeskConfig {
             exclude_statuses: vec![
                 "Canceled".to_owned(),
                 "Closed".to_owned(),
+                "Done".to_owned(),
                 "Resolved".to_owned(),
             ],
         }
@@ -257,6 +258,12 @@ mod tests {
         assert_eq!(config.service_desk.acting_account, "bot@example.com");
         assert!(config.service_desk.included_reporters.is_empty());
         assert!(config.service_desk.included_organizations.is_empty());
+        assert!(
+            config
+                .service_desk
+                .exclude_statuses
+                .contains(&"Done".to_owned())
+        );
         assert!(!config.escalation.live);
         assert_eq!(config.escalation.threshold_days, 3);
         assert!(config.escalation.business_days);

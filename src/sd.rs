@@ -352,6 +352,13 @@ pub trait ServiceDeskApi {
     fn create_request(&self, payload: &CreateRequestPayload) -> Result<CreatedRequest>;
 }
 
+pub fn ticket_url(base_url: &str, service_desk_id: &str, request_key: &str) -> String {
+    format!(
+        "{}/servicedesk/customer/portal/{service_desk_id}/{request_key}",
+        base_url.trim_end_matches('/')
+    )
+}
+
 pub fn value_label(value: &Value) -> Option<String> {
     value
         .as_str()

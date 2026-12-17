@@ -257,7 +257,9 @@ mod tests {
             10_000_000_000,
         )
         .unwrap();
-        assert!(output.contains("DRY-RUN reminder comment: SD-1"));
+        assert!(output.contains(
+            "DRY-RUN reminder comment: https://sd.example.com/servicedesk/customer/portal/1/SD-1"
+        ));
         assert!(api.added_comments.borrow().is_empty());
         assert!(state.requests.is_empty());
     }
@@ -293,7 +295,9 @@ mod tests {
             10_000_000_000,
         )
         .unwrap();
-        assert!(output.contains("LIVE reminder comment: SD-1"));
+        assert!(output.contains(
+            "LIVE reminder comment: https://sd.example.com/servicedesk/customer/portal/1/SD-1"
+        ));
         assert_eq!(api.added_comments.borrow().len(), 1);
         assert_eq!(
             state.requests["SD-1"].reminder_sent_at_ms,

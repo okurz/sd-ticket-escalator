@@ -62,8 +62,9 @@ fn detail_line(assessment: &RequestAssessment) -> String {
         .map(EscalationAction::stage_label)
         .unwrap_or("none");
     format!(
-        "{}: state={}, age={} days, threshold={} days, next={}",
+        "[{}]({}): state={}, age={} days, threshold={} days, next={}",
         assessment.request_key,
+        assessment.url,
         assessment.classification.label(),
         assessment.age_days,
         assessment.threshold_days,
@@ -84,6 +85,7 @@ mod tests {
     ) -> RequestAssessment {
         RequestAssessment {
             request_key: key.to_owned(),
+            url: format!("https://sd.example.com/servicedesk/customer/portal/1/{key}"),
             requester: requester.to_owned(),
             teams: teams.into_iter().map(str::to_owned).collect(),
             classification,

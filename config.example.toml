@@ -7,7 +7,7 @@ token_file = "~/.config/sd-ticket-escalator/token"
 acting_account = "bot@example.com"
 included_reporters = []
 included_organizations = []
-exclude_statuses = ["Canceled", "Closed", "Resolved"]
+exclude_statuses = ["Canceled", "Closed", "Done", "Resolved"]
 
 [escalation]
 live = false

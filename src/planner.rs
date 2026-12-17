@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use crate::classify::{Classification, classify};
 use crate::config::{Config, EscalationConfig};
 use crate::notifier::{Notifier, resolve_target};
-use crate::sd::{Comment, CreateRequestPayload, Request, RequestTypeField, ServiceDeskApi};
+use crate::sd::{
+    Comment, CreateRequestPayload, Request, RequestTypeField, ServiceDeskApi, ticket_url,
+};
 use crate::state::State;
 
 pub const REMINDER_MARKER: &str = "[sd-ticket-escalator:reminder]";
@@ -55,6 +57,7 @@ impl EscalationAction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestAssessment {
     pub request_key: String,
+    pub url: String,
     pub requester: String,
     pub teams: Vec<String>,
     pub classification: Classification,
@@ -80,7 +83,7 @@ impl RequestAssessment {
         };
         format!(
             "{}: state={}; age_days={}; threshold_days={}; next={}; requester={}; teams={}",
-            self.request_key,
+            self.url,
             self.classification.label(),
             self.age_days,
             self.threshold_days,
@@ -141,12 +144,23 @@ pub fn assess_request(
         .or(record.linked_ticket_key.clone());
     let chat_nudge_sent = record.chat_nudge_sent_at_ms.is_some();
 
+    let service_desk_id = if request.service_desk_id.is_empty() {
+        config.service_desk.service_desk_id.to_string()
+    } else {
+        request.service_desk_id.clone()
+    };
+    let url = ticket_url(
+        &config.service_desk.base_url,
+        &service_desk_id,
+        &request.key,
+    );
     let next_action = if classification_result.classification.needs_escalation() {
         if let Some(reminder_ms) = reminder_sent_ms {
             plan_after_reminder(
                 api,
                 config,
                 request,
+                &url,
                 age_days,
                 threshold_days,
                 reminder_ms,
@@ -159,6 +173,7 @@ pub fn assess_request(
                 request_key: request.key.clone(),
                 body: reminder_comment_body(
                     request,
+                    &url,
                     age_days,
                     threshold_days,
                     &classification_result.classification,
@@ -173,6 +188,7 @@ pub fn assess_request(
 
     Ok(RequestAssessment {
         request_key: request.key.clone(),
+        url,
         requester: requester_label(request),
         teams: request.components(),
         classification: classification_result.classification,
@@ -190,6 +206,7 @@ fn plan_after_reminder(
     api: &dyn ServiceDeskApi,
     config: &Config,
     request: &Request,
+    url: &str,
     age_days: u32,
     threshold_days: u32,
     reminder_ms: i64,
@@ -207,7 +224,7 @@ fn plan_after_reminder(
             &config.runtime.timezone,
         )? >= config.escalation.linked_ticket_offset_days;
         if linked_due {
-            return build_linked_ticket_action(api, config, request, age_days, threshold_days)
+            return build_linked_ticket_action(api, config, request, url, age_days, threshold_days)
                 .map(Some);
         }
         return Ok(None);
@@ -226,6 +243,7 @@ fn plan_after_reminder(
         Ok(Some(build_chat_nudge_action(
             config,
             request,
+            url,
             age_days,
             threshold_days,
         )))
@@ -238,6 +256,7 @@ fn build_linked_ticket_action(
     api: &dyn ServiceDeskApi,
     config: &Config,
     request: &Request,
+    url: &str,
     age_days: u32,
     threshold_days: u32,
 ) -> Result<EscalationAction> {
@@ -288,6 +307,7 @@ fn build_linked_ticket_action(
         "description".to_owned(),
         json!(linked_ticket_description(
             request,
+            url,
             age_days,
             threshold_days,
             impact.as_deref(),
@@ -314,6 +334,7 @@ fn build_linked_ticket_action(
 fn build_chat_nudge_action(
     config: &Config,
     request: &Request,
+    url: &str,
     age_days: u32,
     threshold_days: u32,
 ) -> EscalationAction {
@@ -325,7 +346,7 @@ fn build_chat_nudge_action(
     let channel = resolve_target(config, &team);
     let message = format!(
         "SD request {} ({}) has no substantive public reply after {} days (threshold {} business days). Team: {}. Blocked: {}. Please follow up.",
-        request.key,
+        url,
         request.summary(),
         age_days,
         threshold_days,
@@ -436,6 +457,7 @@ pub fn elapsed_days(
 
 pub fn reminder_comment_body(
     request: &Request,
+    url: &str,
     age_days: u32,
     threshold_days: u32,
     classification: &Classification,
@@ -446,7 +468,7 @@ pub fn reminder_comment_body(
         .unwrap_or_default();
     format!(
         "{mention}Automated reminder from sd-ticket-escalator: {} has no substantive public reply after {} days (threshold {} business days; state: {}). Please provide a concrete update on next steps or confirm the request is waiting on the requester.\n{}",
-        request.key,
+        url,
         age_days,
         threshold_days,
         classification.label(),
@@ -456,16 +478,18 @@ pub fn reminder_comment_body(
 
 pub fn linked_ticket_description(
     request: &Request,
+    url: &str,
     age_days: u32,
     threshold_days: u32,
     impact: Option<&str>,
     urgency: Option<&str>,
 ) -> String {
     format!(
-        "Linked higher-priority reminder for SD request {}.\n\nOriginal request: {} - {}\nOriginal impact: {}; original urgency: {}\nReason: no substantive public reply after {} days (threshold {} business days).\nThis ticket links back to {} and keeps the original history in one place.",
+        "Linked higher-priority reminder for SD request {}.\n\nOriginal request: {} - {} ({})\nOriginal impact: {}; original urgency: {}\nReason: no substantive public reply after {} days (threshold {} business days).\nThis ticket links back to {} and keeps the original history in one place.",
         request.key,
         request.key,
         request.summary(),
+        url,
         impact.unwrap_or("unknown"),
         urgency.unwrap_or("unknown"),
         age_days,
@@ -855,8 +879,10 @@ mod tests {
         let mut config = config();
         let mut resolved = request("SD-2", 0, "Medium", "Medium");
         resolved.current_status.status = "Resolved".to_owned();
+        let mut done = request("SD-3", 0, "Medium", "Medium");
+        done.current_status.status = "Done".to_owned();
         let api = MockApi::new(
-            vec![request("SD-1", 0, "Medium", "Medium"), resolved],
+            vec![request("SD-1", 0, "Medium", "Medium"), resolved, done],
             HashMap::new(),
         );
         let assessments = plan_requests(&api, &config, &State::default(), 10_000_000_000).unwrap();
@@ -864,7 +890,7 @@ mod tests {
         assert_eq!(assessments[0].request_key, "SD-1");
         config.service_desk.exclude_statuses.clear();
         let assessments = plan_requests(&api, &config, &State::default(), 10_000_000_000).unwrap();
-        assert_eq!(assessments.len(), 2);
+        assert_eq!(assessments.len(), 3);
     }
 
     #[test]
@@ -1062,6 +1088,7 @@ mod tests {
     fn summary_line_formats_assessment() {
         let assessment = RequestAssessment {
             request_key: "SD-1".to_owned(),
+            url: "https://sd.example.com/servicedesk/customer/portal/1/SD-1".to_owned(),
             requester: "requester@example.com".to_owned(),
             teams: vec!["Email".to_owned()],
             classification: Classification::NeverAnswered,
