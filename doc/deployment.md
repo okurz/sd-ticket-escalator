@@ -60,3 +60,65 @@ systemctl --user enable --now sd-ticket-escalator-digest.timer
 The run timer executes daily; the digest timer runs weekly on Monday. The
 system timezone should match `[runtime] timezone` or override the timer schedule
 explicitly.
+
+## Container image
+
+`.github/workflows/container.yml` builds `Containerfile` and pushes
+`ghcr.io/okurz/sd-ticket-escalator:sha-<7-char-commit>` on every push to `main`.
+Pin the deployed CronJobs to that tag; do not deploy `latest`. Ensure the GHCR
+package is readable by the cluster or add an image pull secret.
+
+## Kubernetes CronJobs
+
+Deploy the CronJobs to a Kubernetes cluster and namespace with at least
+1 CPU and 1Gi memory available.
+
+Manifests live in `contrib/kubernetes/` without a Namespace object; create the
+namespace in your cluster first. The ConfigMap is mounted at
+`/etc/sd-ticket-escalator/config.toml`, the token Secret at
+`/etc/sd-ticket-escalator/token`, and the 100Mi PVC at
+`/var/lib/sd-ticket-escalator`. Keep `live = false` in the ConfigMap until live
+Service Desk writes are explicitly approved.
+
+1. Update `contrib/kubernetes/configmap.yaml` with the real Service Desk and
+   notification settings, keeping `live = false` and the container paths.
+2. Create the token Secret from the local token file without committing it:
+
+   ```sh
+   KC="${KUBECONFIG:-$HOME/.kube/config}"
+   kubectl --kubeconfig "$KC" -n sd-ticket-escalator create secret generic \
+     sd-ticket-escalator-secrets \
+     --from-file=token="$HOME/.config/sd-ticket-escalator/token" \
+     --dry-run=client -o yaml | kubectl --kubeconfig "$KC" -n sd-ticket-escalator apply -f -
+   ```
+
+3. Set the pinned image tag in `contrib/kubernetes/kustomization.yaml` and
+   `storageClassName` in `contrib/kubernetes/pvc.yaml` (or use a temporary
+   overlay), then apply:
+
+   ```sh
+   kubectl --kubeconfig "$KC" -n sd-ticket-escalator apply -k contrib/kubernetes
+   ```
+
+4. Verify the CronJobs and one dry-run Job:
+
+   ```sh
+   kubectl --kubeconfig "$KC" -n sd-ticket-escalator get cronjobs,jobs,pods
+   kubectl --kubeconfig "$KC" -n sd-ticket-escalator create job \
+     sd-ticket-escalator-audit --from=cronjob/sd-ticket-escalator-run
+   kubectl --kubeconfig "$KC" -n sd-ticket-escalator logs \
+     job/sd-ticket-escalator-audit
+   ```
+
+`run` executes daily at 07:00 and `digest` weekly on Monday at 08:00 in
+`Europe/Berlin`, with `concurrencyPolicy: Forbid` and bounded Job history. Logs
+remain available through `kubectl logs` and the Rancher UI; no alert destination
+is configured yet. Rollback is to suspend both CronJobs, restore the previous
+ConfigMap/Secret or state snapshot if needed, and resume after verification:
+
+```sh
+kubectl --kubeconfig "$KC" -n sd-ticket-escalator patch cronjob \
+  sd-ticket-escalator-run --type merge -p '{"spec":{"suspend":true}}'
+kubectl --kubeconfig "$KC" -n sd-ticket-escalator patch cronjob \
+  sd-ticket-escalator-digest --type merge -p '{"spec":{"suspend":true}}'
+```

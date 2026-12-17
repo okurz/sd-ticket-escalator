@@ -1,0 +1,151 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sd-ticket-escalator-run
+  labels:
+    app.kubernetes.io/name: sd-ticket-escalator
+spec:
+  schedule: "0 7 * * *"
+  timeZone: Europe/Berlin
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sd-ticket-escalator
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+          containers:
+            - name: sd-ticket-escalator
+              image: ghcr.io/okurz/sd-ticket-escalator:sha-REPLACE_ME
+              imagePullPolicy: IfNotPresent
+              args:
+                - --config
+                - /etc/sd-ticket-escalator/config.toml
+                - run
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: config-and-token
+                  mountPath: /etc/sd-ticket-escalator
+                  readOnly: true
+                - name: state
+                  mountPath: /var/lib/sd-ticket-escalator
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: config-and-token
+              projected:
+                defaultMode: 0440
+                sources:
+                  - configMap:
+                      name: sd-ticket-escalator-config
+                      items:
+                        - key: config.toml
+                          path: config.toml
+                  - secret:
+                      name: sd-ticket-escalator-secrets
+                      items:
+                        - key: token
+                          path: token
+            - name: state
+              persistentVolumeClaim:
+                claimName: sd-ticket-escalator-state
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sd-ticket-escalator-digest
+  labels:
+    app.kubernetes.io/name: sd-ticket-escalator
+spec:
+  schedule: "0 8 * * 1"
+  timeZone: Europe/Berlin
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sd-ticket-escalator
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+          containers:
+            - name: sd-ticket-escalator
+              image: ghcr.io/okurz/sd-ticket-escalator:sha-REPLACE_ME
+              imagePullPolicy: IfNotPresent
+              args:
+                - --config
+                - /etc/sd-ticket-escalator/config.toml
+                - digest
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: config-and-token
+                  mountPath: /etc/sd-ticket-escalator
+                  readOnly: true
+                - name: state
+                  mountPath: /var/lib/sd-ticket-escalator
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: config-and-token
+              projected:
+                defaultMode: 0440
+                sources:
+                  - configMap:
+                      name: sd-ticket-escalator-config
+                      items:
+                        - key: config.toml
+                          path: config.toml
+                  - secret:
+                      name: sd-ticket-escalator-secrets
+                      items:
+                        - key: token
+                          path: token
+            - name: state
+              persistentVolumeClaim:
+                claimName: sd-ticket-escalator-state
+            - name: tmp
+              emptyDir: {}

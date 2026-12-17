@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sd-ticket-escalator-state
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: REPLACE_ME
+  resources:
+    requests:
+      storage: 100Mi
