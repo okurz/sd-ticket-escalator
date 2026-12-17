@@ -86,11 +86,15 @@ Service Desk writes are explicitly approved.
 
    ```sh
    KC="${KUBECONFIG:-$HOME/.kube/config}"
+   TOKEN_FILE="$HOME/.config/sd-ticket-escalator/token"
    kubectl --kubeconfig "$KC" -n sd-ticket-escalator create secret generic \
-     sd-ticket-escalator-secrets \
-     --from-file=token="$HOME/.config/sd-ticket-escalator/token" \
+     sd-ticket-escalator-secrets --from-file=token="$TOKEN_FILE" \
      --dry-run=client -o yaml | kubectl --kubeconfig "$KC" -n sd-ticket-escalator apply -f -
    ```
+
+   Use the token file configured in `service_desk.token_file`. When the GHCR package
+   is private, create an image pull secret `ghcr-pull` and attach it to the
+   namespace default ServiceAccount or the CronJob pod specs.
 
 3. Set the pinned image tag in `contrib/kubernetes/kustomization.yaml` and
    `storageClassName` in `contrib/kubernetes/pvc.yaml` (or use a temporary
