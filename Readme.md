@@ -33,6 +33,10 @@ notification settings. Default paths: config
 `~/.config/sd-ticket-escalator/token` (mode `600`), state
 `~/.local/state/sd-ticket-escalator/state.json`.
 
+`[escalation] quiet_periods` lists recurring `MM-DD..MM-DD` ranges
+(default `["12-22..01-07"]`); matching dates suppress all escalation actions
+and do not count as business days.
+
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer
 examples are in `doc/deployment.md` and `contrib/systemd/`.

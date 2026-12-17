@@ -6,7 +6,7 @@ use chrono_tz::Tz;
 use serde_json::{Value, json};
 
 use crate::classify::{Classification, classify};
-use crate::config::{Config, EscalationConfig};
+use crate::config::{Config, EscalationConfig, QuietPeriod};
 use crate::notifier::{Notifier, resolve_target};
 use crate::sd::{
     Comment, CreateRequestPayload, Request, RequestTypeField, ServiceDeskApi, ticket_url,
@@ -132,6 +132,7 @@ pub fn assess_request(
         now_ms,
         config.escalation.business_days,
         &config.runtime.timezone,
+        &config.escalation.quiet_periods,
     )?;
     let record = state
         .requests
@@ -156,7 +157,12 @@ pub fn assess_request(
         &service_desk_id,
         &request.key,
     );
-    let next_action = if classification_result.classification.needs_escalation() {
+    let quiet = config
+        .escalation
+        .is_quiet_date(local_date(now_ms, &config.runtime.timezone)?);
+    let next_action = if quiet {
+        None
+    } else if classification_result.classification.needs_escalation() {
         if let Some(reminder_ms) = reminder_sent_ms {
             plan_after_reminder(
                 api,
@@ -226,6 +232,7 @@ fn plan_after_reminder(
             now_ms,
             config.escalation.business_days,
             &config.runtime.timezone,
+            &config.escalation.quiet_periods,
         )? >= config.escalation.linked_ticket_offset_days;
         if linked_due {
             return build_linked_ticket_action(api, config, request, url, age_days, threshold_days)
@@ -242,6 +249,7 @@ fn plan_after_reminder(
         now_ms,
         config.escalation.business_days,
         &config.runtime.timezone,
+        &config.escalation.quiet_periods,
     )? >= config.escalation.chat_nudge_offset_days;
     if chat_due {
         Ok(Some(build_chat_nudge_action(
@@ -428,6 +436,7 @@ pub fn elapsed_days(
     now_ms: i64,
     business_days: bool,
     timezone: &str,
+    quiet_periods: &[QuietPeriod],
 ) -> Result<u32> {
     if now_ms <= reference_ms {
         return Ok(0);
@@ -449,7 +458,9 @@ pub fn elapsed_days(
     while date < now_date {
         if let Some(next) = date.succ_opt() {
             date = next;
-            if !matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
+            if !matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
+                && !quiet_periods.iter().any(|period| period.contains(date))
+            {
                 days += 1;
             }
         } else {
@@ -457,6 +468,14 @@ pub fn elapsed_days(
         }
     }
     Ok(days)
+}
+
+fn local_date(ms: i64, timezone: &str) -> Result<chrono::NaiveDate> {
+    let tz: Tz = timezone
+        .parse()
+        .with_context(|| format!("unknown timezone {timezone}"))?;
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(ms).context("invalid timestamp")?;
+    Ok(timestamp.with_timezone(&tz).date_naive())
 }
 
 pub fn reminder_comment_body(
@@ -846,10 +865,81 @@ mod tests {
     fn elapsed_days_counts_calendar_and_business_days() {
         let friday = ms("2026-12-18T12:00:00+0000");
         let monday = ms("2026-12-21T12:00:00+0000");
-        assert_eq!(elapsed_days(friday, monday, true, "UTC").unwrap(), 1);
-        assert_eq!(elapsed_days(friday, monday, false, "UTC").unwrap(), 3);
-        assert_eq!(elapsed_days(monday, friday, true, "UTC").unwrap(), 0);
-        assert!(elapsed_days(friday, monday, true, "Not/AZone").is_err());
+        assert_eq!(elapsed_days(friday, monday, true, "UTC", &[]).unwrap(), 1);
+        assert_eq!(elapsed_days(friday, monday, false, "UTC", &[]).unwrap(), 3);
+        assert_eq!(elapsed_days(monday, friday, true, "UTC", &[]).unwrap(), 0);
+        assert!(elapsed_days(friday, monday, true, "Not/AZone", &[]).is_err());
+    }
+
+    #[test]
+    fn elapsed_days_excludes_quiet_periods_from_business_days() {
+        let config = Config::default();
+        let before = ms("2026-12-18T12:00:00+0000");
+        let quiet_day = ms("2026-12-24T12:00:00+0000");
+        let last_quiet_day = ms("2027-01-07T12:00:00+0000");
+        let after = ms("2027-01-08T12:00:00+0000");
+        assert_eq!(
+            elapsed_days(
+                before,
+                quiet_day,
+                true,
+                "UTC",
+                &config.escalation.quiet_periods
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            elapsed_days(
+                before,
+                last_quiet_day,
+                true,
+                "UTC",
+                &config.escalation.quiet_periods
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            elapsed_days(before, after, true, "UTC", &config.escalation.quiet_periods).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn quiet_period_suppresses_actions() {
+        let config = config();
+        let created = ms("2026-12-01T12:00:00+0000");
+        let api = MockApi::new(
+            vec![request("SD-1", created, "Medium", "Medium")],
+            HashMap::new(),
+        );
+        for quiet in ["2026-12-22T12:00:00+0000", "2027-01-07T12:00:00+0000"] {
+            let assessments = plan_requests(&api, &config, &State::default(), ms(quiet)).unwrap();
+            assert!(assessments[0].next_action.is_none());
+        }
+        let before = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2026-12-21T12:00:00+0000"),
+        )
+        .unwrap();
+        assert!(matches!(
+            before[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
+        let after = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-08T12:00:00+0000"),
+        )
+        .unwrap();
+        assert!(matches!(
+            after[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
     }
 
     #[test]

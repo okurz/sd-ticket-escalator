@@ -13,6 +13,7 @@ exclude_statuses = ["Canceled", "Closed", "Done", "Resolved"]
 live = false
 threshold_days = 3
 business_days = true
+quiet_periods = ["12-22..01-07"]
 linked_ticket_offset_days = 5
 chat_nudge_offset_days = 10
 

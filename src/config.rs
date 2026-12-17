@@ -3,7 +3,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use chrono::{Datelike, NaiveDate};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -52,12 +53,68 @@ impl ServiceDeskConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuietPeriod {
+    start: (u32, u32),
+    end: (u32, u32),
+}
+
+impl QuietPeriod {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let (start, end) = raw
+            .trim()
+            .split_once("..")
+            .ok_or_else(|| anyhow!("quiet period {raw:?} must use MM-DD..MM-DD"))?;
+        Ok(Self {
+            start: parse_month_day(start)?,
+            end: parse_month_day(end)?,
+        })
+    }
+
+    pub fn contains(&self, date: NaiveDate) -> bool {
+        let month_day = (date.month(), date.day());
+        if self.start <= self.end {
+            month_day >= self.start && month_day <= self.end
+        } else {
+            month_day >= self.start || month_day <= self.end
+        }
+    }
+}
+
+fn parse_month_day(raw: &str) -> Result<(u32, u32)> {
+    let (month, day) = raw
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| anyhow!("date {raw:?} must use MM-DD"))?;
+    let month: u32 = month
+        .parse()
+        .with_context(|| format!("invalid month in {raw:?}"))?;
+    let day: u32 = day
+        .parse()
+        .with_context(|| format!("invalid day in {raw:?}"))?;
+    if NaiveDate::from_ymd_opt(2024, month, day).is_none() {
+        return Err(anyhow!("invalid calendar date {raw:?}"));
+    }
+    Ok((month, day))
+}
+
+impl<'de> Deserialize<'de> for QuietPeriod {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EscalationConfig {
     pub live: bool,
     pub threshold_days: u32,
     pub business_days: bool,
+    pub quiet_periods: Vec<QuietPeriod>,
     pub threshold_days_by_impact: BTreeMap<String, u32>,
     pub threshold_days_by_urgency: BTreeMap<String, u32>,
     pub linked_ticket_offset_days: u32,
@@ -71,6 +128,7 @@ impl Default for EscalationConfig {
             live: false,
             threshold_days: 3,
             business_days: true,
+            quiet_periods: vec![QuietPeriod::parse("12-22..01-07").expect("valid default")],
             threshold_days_by_impact: BTreeMap::from([
                 ("High".to_owned(), 2),
                 ("Medium".to_owned(), 3),
@@ -85,6 +143,14 @@ impl Default for EscalationConfig {
             chat_nudge_offset_days: 10,
             linked_ticket: LinkedTicketConfig::default(),
         }
+    }
+}
+
+impl EscalationConfig {
+    pub fn is_quiet_date(&self, date: NaiveDate) -> bool {
+        self.quiet_periods
+            .iter()
+            .any(|period| period.contains(date))
     }
 }
 
@@ -267,6 +333,10 @@ mod tests {
         assert!(!config.escalation.live);
         assert_eq!(config.escalation.threshold_days, 3);
         assert!(config.escalation.business_days);
+        assert_eq!(
+            config.escalation.quiet_periods,
+            vec![QuietPeriod::parse("12-22..01-07").unwrap()]
+        );
         assert_eq!(config.escalation.linked_ticket_offset_days, 5);
         assert_eq!(config.escalation.chat_nudge_offset_days, 10);
         assert_eq!(
@@ -301,6 +371,48 @@ mod tests {
         assert_eq!(config.notifications.backend, NotificationBackend::Email);
         assert_eq!(config.notifications.email.smtp_host, "mail.example.test");
         assert_eq!(config.notifications.email.smtp_port, 25);
+    }
+
+    #[test]
+    fn quiet_period_matches_wrapping_year_dates() {
+        let period = QuietPeriod::parse("12-22..01-07").unwrap();
+        assert!(!period.contains(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()));
+        assert!(period.contains(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()));
+        assert!(period.contains(NaiveDate::from_ymd_opt(2027, 1, 7).unwrap()));
+        assert!(!period.contains(NaiveDate::from_ymd_opt(2027, 1, 8).unwrap()));
+        assert!(!period.contains(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()));
+    }
+
+    #[test]
+    fn quiet_period_can_be_overridden_or_disabled() {
+        let custom: Config = toml::from_str(
+            r#"
+                [escalation]
+                quiet_periods = ["12-24..12-26"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.escalation.quiet_periods,
+            vec![QuietPeriod::parse("12-24..12-26").unwrap()]
+        );
+        let disabled: Config = toml::from_str(
+            r#"
+                [escalation]
+                quiet_periods = []
+            "#,
+        )
+        .unwrap();
+        assert!(disabled.escalation.quiet_periods.is_empty());
+    }
+
+    #[test]
+    fn invalid_quiet_period_is_rejected() {
+        for raw in ["12-22", "13-01..01-07", "12-22..02-30"] {
+            let result: Result<Config, _> =
+                toml::from_str(&format!("[escalation]\nquiet_periods = [\"{raw}\"]\n"));
+            assert!(result.is_err(), "expected {raw:?} to be rejected");
+        }
     }
 
     #[test]
@@ -359,6 +471,10 @@ mod tests {
         let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         assert_eq!(example.service_desk.service_desk_id, 1);
         assert!(!example.escalation.live);
+        assert_eq!(
+            example.escalation.quiet_periods,
+            vec![QuietPeriod::parse("12-22..01-07").unwrap()]
+        );
         assert_eq!(example.escalation.chat_nudge_offset_days, 10);
     }
 }
