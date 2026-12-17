@@ -26,7 +26,7 @@ pub fn render_process_update(events: &[&ReminderEvent]) -> Option<String> {
     }
     let mut output = String::new();
     output.push_str(&format!(
-        "Automated update from sd-ticket-escalator: {} Service Desk request(s) needed a reminder because they had no substantive public reply within the configured threshold. Tracking these as process/workflow problem instances.\n\nDate(s): {}\nTotal: {}\n\nBy team:\n",
+        "Automated update from [sd-ticket-escalator|https://github.com/okurz/sd-ticket-escalator]: {} Service Desk request(s) needed a reminder because they had no substantive public reply within the configured threshold. Tracking these as process/workflow problem instances.\n\nDate(s): {}\nTotal: {}\n\nBy team:\n",
         events.len(),
         dates.into_iter().collect::<Vec<_>>().join(", "),
         events.len()
@@ -87,6 +87,9 @@ mod tests {
         ];
         let refs: Vec<&ReminderEvent> = events.iter().collect();
         let comment = render_process_update(&refs).unwrap();
+        assert!(
+            comment.contains("[sd-ticket-escalator|https://github.com/okurz/sd-ticket-escalator]")
+        );
         assert!(comment.contains("Total: 3"));
         assert!(comment.contains("* Email (2)"));
         assert!(comment.contains("* unassigned (1)"));
