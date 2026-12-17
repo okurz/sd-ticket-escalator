@@ -18,6 +18,7 @@ fn containerfile_builds_release_binary_and_runs_non_root() {
 fn container_workflow_publishes_short_commit_image() {
     let workflow = asset(".github/workflows/container.yml");
     assert!(workflow.contains("packages: write"));
+    assert!(workflow.contains("secrets.GHCR_PUSH_TOKEN"));
     assert!(workflow.contains("branches: [main]"));
     assert!(workflow.contains("sha-${GITHUB_SHA:0:7}"));
     assert!(workflow.contains("ghcr.io/okurz/sd-ticket-escalator:${tag}"));

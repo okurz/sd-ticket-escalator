@@ -65,8 +65,11 @@ explicitly.
 
 `.github/workflows/container.yml` builds `Containerfile` and pushes
 `ghcr.io/okurz/sd-ticket-escalator:sha-<7-char-commit>` on every push to `main`.
-Pin the deployed CronJobs to that tag; do not deploy `latest`. Ensure the GHCR
-package is readable by the cluster or add an image pull secret.
+The workflow authenticates with the `GHCR_PUSH_TOKEN` repository secret, a PAT
+with `write:packages`; the existing package is not linked to the repository, so
+`GITHUB_TOKEN` cannot push it. Pin the deployed CronJobs to that tag; do not
+deploy `latest`. Ensure the GHCR package is readable by the cluster or add an
+image pull secret.
 
 ## Kubernetes CronJobs
 
