@@ -34,7 +34,7 @@ notification settings. Default paths: config
 `~/.local/state/sd-ticket-escalator/state.json`.
 
 `[escalation] quiet_periods` lists recurring `MM-DD..MM-DD` ranges
-(default `["12-22..01-07"]`); matching dates suppress all escalation actions
+(default `["12-18..01-07"]`); matching dates suppress all escalation actions
 and do not count as business days.
 
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack

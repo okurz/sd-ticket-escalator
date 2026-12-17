@@ -33,7 +33,7 @@ fn kubernetes_config_keeps_dry_run_and_container_paths() {
     assert!(configmap.contains("token_file = \"/etc/sd-ticket-escalator/token\""));
     assert!(configmap.contains("state_file = \"/var/lib/sd-ticket-escalator/state.json\""));
     assert!(configmap.contains("timezone = \"Europe/Berlin\""));
-    assert!(configmap.contains("quiet_periods = [\"12-22..01-07\"]"));
+    assert!(configmap.contains("quiet_periods = [\"12-18..01-07\"]"));
 }
 
 #[test]

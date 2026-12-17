@@ -874,7 +874,7 @@ mod tests {
     #[test]
     fn elapsed_days_excludes_quiet_periods_from_business_days() {
         let config = Config::default();
-        let before = ms("2026-12-18T12:00:00+0000");
+        let before = ms("2026-12-16T12:00:00+0000");
         let quiet_day = ms("2026-12-24T12:00:00+0000");
         let last_quiet_day = ms("2027-01-07T12:00:00+0000");
         let after = ms("2027-01-08T12:00:00+0000");
@@ -914,7 +914,7 @@ mod tests {
             vec![request("SD-1", created, "Medium", "Medium")],
             HashMap::new(),
         );
-        for quiet in ["2026-12-22T12:00:00+0000", "2027-01-07T12:00:00+0000"] {
+        for quiet in ["2026-12-18T12:00:00+0000", "2027-01-07T12:00:00+0000"] {
             let assessments = plan_requests(&api, &config, &State::default(), ms(quiet)).unwrap();
             assert!(assessments[0].next_action.is_none());
         }
@@ -922,7 +922,7 @@ mod tests {
             &api,
             &config,
             &State::default(),
-            ms("2026-12-21T12:00:00+0000"),
+            ms("2026-12-17T12:00:00+0000"),
         )
         .unwrap();
         assert!(matches!(

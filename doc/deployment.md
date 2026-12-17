@@ -27,7 +27,7 @@ repository.
   chat nudge ten business days after the reminder. N is scaled by original
   impact/urgency from config.
 - `[escalation] quiet_periods` lists recurring `MM-DD..MM-DD` ranges
-  (default `["12-22..01-07"]`); matching local dates suppress all escalations
+  (default `["12-18..01-07"]`); matching local dates suppress all escalations
   and are excluded from business-day ages.
 - Reminder events are recorded in the local state file and summarized in the
   digest's process problem section. `process-update` prints the proposed

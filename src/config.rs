@@ -128,7 +128,7 @@ impl Default for EscalationConfig {
             live: false,
             threshold_days: 3,
             business_days: true,
-            quiet_periods: vec![QuietPeriod::parse("12-22..01-07").expect("valid default")],
+            quiet_periods: vec![QuietPeriod::parse("12-18..01-07").expect("valid default")],
             threshold_days_by_impact: BTreeMap::from([
                 ("High".to_owned(), 2),
                 ("Medium".to_owned(), 3),
@@ -335,7 +335,7 @@ mod tests {
         assert!(config.escalation.business_days);
         assert_eq!(
             config.escalation.quiet_periods,
-            vec![QuietPeriod::parse("12-22..01-07").unwrap()]
+            vec![QuietPeriod::parse("12-18..01-07").unwrap()]
         );
         assert_eq!(config.escalation.linked_ticket_offset_days, 5);
         assert_eq!(config.escalation.chat_nudge_offset_days, 10);
@@ -473,7 +473,7 @@ mod tests {
         assert!(!example.escalation.live);
         assert_eq!(
             example.escalation.quiet_periods,
-            vec![QuietPeriod::parse("12-22..01-07").unwrap()]
+            vec![QuietPeriod::parse("12-18..01-07").unwrap()]
         );
         assert_eq!(example.escalation.chat_nudge_offset_days, 10);
     }
