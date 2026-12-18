@@ -98,9 +98,9 @@ The prompt asks conservatively for `substantive_reply_needed` or
 `parked_no_reply_needed` at >= 80% confidence suppresses all escalation
 actions. Decisions are cached in the state file by a fingerprint covering the
 request key, last public comment id/checksum, system prompt, full bounded
-prompt, and model;
-they are recorded in audit output and the digest LLM triage decisions section,
-and can be overridden with `force_substantive_requests = ["SD-..."]` or by
+prompt, and model; they are recorded in audit output and the digest LLM triage
+decisions section, and can be overridden with
+`force_substantive_requests = ["SD-..."]` or by
 disabling `[llm]`. A missing or unreadable URL file, timeout, HTTP error,
 malformed response, or low confidence fails open to deterministic
 classification and never blocks escalation; failures print a warning to

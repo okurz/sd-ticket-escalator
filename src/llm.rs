@@ -326,7 +326,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
-    let mut truncated: String = text.chars().take(max_chars).collect();
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
     truncated.push('…');
     truncated
 }
@@ -346,7 +346,6 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use crate::config::LlmConfig;
     use crate::sd::{ApiTimestamp, ApiUser, CurrentStatus, RequestField};
     use anyhow::anyhow;
 
@@ -474,11 +473,7 @@ mod tests {
         ];
         let input = TriageInput::from_request(&request(), &comments, 1, 30);
         assert!(input.prompt_text.contains("External vendor maintenance"));
-        assert!(
-            input
-                .prompt_text
-                .contains("latest public update with more…")
-        );
+        assert!(input.prompt_text.contains("latest public update with mor…"));
         assert!(!input.prompt_text.contains("more text"));
         assert!(!input.prompt_text.contains("first public update"));
         assert!(!input.prompt_text.contains("internal secret note"));

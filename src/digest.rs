@@ -298,4 +298,29 @@ mod tests {
         assert!(section.contains("SD-2"));
         assert!(section.contains("outcome=kept"));
     }
+
+    #[test]
+    fn digest_with_only_llm_suppressed_requests_keeps_decisions_section() {
+        let mut parked = assessment(
+            "SD-1",
+            "alice@example.com",
+            vec!["Email"],
+            Classification::NeverAnswered,
+        );
+        parked.reminder_sent = true;
+        parked.llm_suppressed = true;
+        parked.llm_decision = Some(LlmDecisionRecord {
+            fingerprint: "sd-1:id=1".to_owned(),
+            decision: LlmVerdict::ParkedNoReplyNeeded,
+            reason: "Waiting on external vendor".to_owned(),
+            confidence_percent: 90,
+            decided_at_ms: 10,
+        });
+        let digest = render_digest(&[parked]);
+        let actionable = digest.split("## LLM triage decisions").next().unwrap();
+        assert!(actionable.contains("No open requests without a substantive reply."));
+        assert!(!actionable.contains("SD-1"));
+        assert!(!actionable.contains("## Process problem instances"));
+        assert!(digest.contains("outcome=suppressed"));
+    }
 }

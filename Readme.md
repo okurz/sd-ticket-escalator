@@ -69,14 +69,14 @@ summary, impact/urgency/team labels, optional description, and the last
 `max_body_chars`. Internal comments, comment author personal fields, and tokens
 are not included, but free-text ticket fields can themselves contain personal
 data or email addresses. `base_url_file` can point to an untracked URL file
-such as `~/.secrets/llm_url`. Only confident
-`parked_no_reply_needed` decisions (>= 80%) suppress all escalation actions;
-low confidence, errors, timeouts, malformed responses, or a missing endpoint
-fall open to deterministic classification. Decisions are cached in state by
-the full prompt fingerprint (request key, last public comment id/checksum,
-system prompt, and bounded ticket text) plus model, shown in audit/digest, and
-can be overridden
-per request with `force_substantive_requests` or by disabling LLM triage.
+such as `~/.secrets/llm_url`. Only confident `parked_no_reply_needed`
+decisions (>= 80%) suppress all escalation actions; low confidence, errors,
+timeouts, malformed responses, or a missing endpoint fall open to
+deterministic classification. Decisions are cached in state by the full
+prompt fingerprint (request key, last public comment id/checksum, system
+prompt, and bounded ticket text) plus model, shown in audit/digest, and can be
+overridden per request with `force_substantive_requests` or by disabling LLM
+triage.
 
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer

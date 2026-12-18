@@ -191,6 +191,7 @@ pub fn assess_request(
 
     let llm_decision = if config.llm.enabled
         && classification_result.classification.needs_escalation()
+        && let Some(client) = llm
     {
         let input = TriageInput::from_request(
             request,
@@ -199,33 +200,29 @@ pub fn assess_request(
             config.llm.max_body_chars,
         );
         let fingerprint = input.cache_key(&config.llm.model);
-        if let Some(client) = llm {
-            if let Some(cached) = record
-                .llm_decision
-                .clone()
-                .filter(|decision| decision.fingerprint == fingerprint)
-            {
-                Some(cached)
-            } else {
-                match client.triage(&input) {
-                    Ok(verdict) => Some(LlmDecisionRecord {
-                        fingerprint,
-                        decision: verdict.decision,
-                        reason: verdict.reason,
-                        confidence_percent: verdict.confidence_percent,
-                        decided_at_ms: now_ms,
-                    }),
-                    Err(error) => {
-                        eprintln!(
-                            "warning: LLM triage failed for {}: {error:#}; continuing with deterministic classification",
-                            request.key
-                        );
-                        None
-                    }
+        if let Some(cached) = record
+            .llm_decision
+            .clone()
+            .filter(|decision| decision.fingerprint == fingerprint)
+        {
+            Some(cached)
+        } else {
+            match client.triage(&input) {
+                Ok(verdict) => Some(LlmDecisionRecord {
+                    fingerprint,
+                    decision: verdict.decision,
+                    reason: verdict.reason,
+                    confidence_percent: verdict.confidence_percent,
+                    decided_at_ms: now_ms,
+                }),
+                Err(error) => {
+                    eprintln!(
+                        "warning: LLM triage failed for {}: {error:#}; continuing with deterministic classification",
+                        request.key
+                    );
+                    None
                 }
             }
-        } else {
-            None
         }
     } else {
         None
