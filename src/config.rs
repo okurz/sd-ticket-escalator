@@ -134,20 +134,31 @@ impl Default for LlmConfig {
 impl LlmConfig {
     pub fn resolve_base_url(&self) -> Result<Option<String>> {
         let direct = self.base_url.trim();
-        if !direct.is_empty() {
-            return Ok(Some(direct.trim_end_matches('/').to_owned()));
+        if !direct.is_empty() && self.base_url_file.is_some() {
+            return Err(anyhow!(
+                "configure only one of llm.base_url and llm.base_url_file"
+            ));
         }
-        let Some(path) = &self.base_url_file else {
+        let url = if !direct.is_empty() {
+            direct.to_owned()
+        } else if let Some(path) = &self.base_url_file {
+            let path = expand_tilde(path)?;
+            fs::read_to_string(&path)
+                .with_context(|| format!("reading LLM URL file {}", path.display()))?
+        } else {
             return Ok(None);
         };
-        let path = expand_tilde(path)?;
-        let url = fs::read_to_string(&path)
-            .with_context(|| format!("reading LLM URL file {}", path.display()))?;
-        let url = url.trim();
+        let url = url.trim().trim_end_matches('/');
         if url.is_empty() {
-            return Err(anyhow!("LLM URL file {} is empty", path.display()));
+            return Err(anyhow!("LLM base URL is empty"));
         }
-        Ok(Some(url.trim_end_matches('/').to_owned()))
+        let valid_scheme = url
+            .split_once("://")
+            .is_some_and(|(scheme, rest)| matches!(scheme, "http" | "https") && !rest.is_empty());
+        if !valid_scheme {
+            return Err(anyhow!("LLM base URL must use http:// or https://: {url}"));
+        }
+        Ok(Some(url.to_owned()))
     }
 
     pub fn force_substantive(&self, request_key: &str) -> bool {
@@ -596,7 +607,7 @@ mod tests {
         let url_file = dir.path().join("ollama_url");
         fs::write(&url_file, "http://llm.example:11434/\n").unwrap();
         let mut config = Config::default();
-        config.llm.base_url_file = Some(url_file);
+        config.llm.base_url_file = Some(url_file.clone());
         assert_eq!(
             config.llm.resolve_base_url().unwrap().as_deref(),
             Some("http://llm.example:11434")
@@ -605,6 +616,11 @@ mod tests {
         assert!(config.llm.resolve_base_url().is_err());
         config.llm.base_url_file = None;
         assert_eq!(config.llm.resolve_base_url().unwrap(), None);
+        config.llm.base_url = "ftp://llm.example".to_owned();
+        assert!(config.llm.resolve_base_url().is_err());
+        config.llm.base_url = "https://llm.example".to_owned();
+        config.llm.base_url_file = Some(url_file);
+        assert!(config.llm.resolve_base_url().is_err());
     }
 
     #[test]

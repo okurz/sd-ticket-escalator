@@ -104,7 +104,14 @@ fn execute_with_api_with_llm(
             .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
         return Ok(output);
     }
-    let assessments = plan_requests_with_llm(api, config, state, now_ms, llm)?;
+    let assessments = plan_requests_with_llm(api, config, &*state, now_ms, llm)?;
+    if command == Command::Run && !dry_run {
+        for assessment in &assessments {
+            if let Some(decision) = &assessment.llm_decision {
+                state.record_mut(&assessment.request_key).llm_decision = Some(decision.clone());
+            }
+        }
+    }
     match command {
         Command::Audit => Ok(assessments
             .iter()
@@ -454,14 +461,17 @@ mod tests {
     }
 
     #[test]
-    fn llm_suppressed_request_skips_actions_and_records_decision() {
-        struct MockLlm;
+    fn llm_audit_stays_read_only_and_live_run_caches_decision() {
+        struct MockLlm {
+            calls: RefCell<usize>,
+        }
 
         impl LlmClient for MockLlm {
             fn triage(
                 &self,
                 _input: &crate::llm::TriageInput,
             ) -> Result<crate::llm::TriageVerdict> {
+                *self.calls.borrow_mut() += 1;
                 Ok(crate::llm::TriageVerdict {
                     decision: crate::llm::LlmVerdict::ParkedNoReplyNeeded,
                     reason: "External vendor".to_owned(),
@@ -477,6 +487,9 @@ mod tests {
         };
         let mut config = config();
         config.llm.enabled = true;
+        let llm = MockLlm {
+            calls: RefCell::new(0),
+        };
         let mut state = State::default();
         let output = execute_with_api_with_llm(
             &api,
@@ -486,12 +499,28 @@ mod tests {
             &config,
             &mut state,
             10_000_000_000,
-            Some(&MockLlm),
+            Some(&llm),
         )
         .unwrap();
         assert!(output.contains("llm=parked_no_reply_needed"));
         assert!(output.contains("llm_suppressed=true"));
         assert!(output.contains("next=none"));
+        assert_eq!(*llm.calls.borrow(), 1);
+        assert!(state.requests.is_empty());
+
+        let output = execute_with_api_with_llm(
+            &api,
+            Some(&MockNotifier),
+            Command::Run,
+            false,
+            &config,
+            &mut state,
+            10_000_000_000,
+            Some(&llm),
+        )
+        .unwrap();
+        assert!(output.contains("llm_suppressed=true"));
+        assert_eq!(*llm.calls.borrow(), 2);
         assert_eq!(
             state.requests["SD-1"]
                 .llm_decision
@@ -500,6 +529,20 @@ mod tests {
                 .confidence_percent,
             92
         );
+
+        let output = execute_with_api_with_llm(
+            &api,
+            Some(&MockNotifier),
+            Command::Run,
+            false,
+            &config,
+            &mut state,
+            10_000_000_000,
+            Some(&llm),
+        )
+        .unwrap();
+        assert!(output.contains("llm_suppressed=true"));
+        assert_eq!(*llm.calls.borrow(), 2);
     }
 
     #[test]

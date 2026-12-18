@@ -9,7 +9,6 @@ use crate::classify::{Classification, classify};
 use crate::config::{Config, EscalationConfig, QuietPeriod, ServiceDeskConfig};
 use crate::llm::{
     LlmClient, LlmDecisionRecord, LlmVerdict, SUPPRESS_MIN_CONFIDENCE_PERCENT, TriageInput,
-    comment_fingerprint,
 };
 use crate::notifier::{Notifier, resolve_target};
 use crate::sd::{
@@ -128,7 +127,7 @@ impl RequestAssessment {
 pub fn plan_requests(
     api: &dyn ServiceDeskApi,
     config: &Config,
-    state: &mut State,
+    state: &State,
     now_ms: i64,
 ) -> Result<Vec<RequestAssessment>> {
     plan_requests_with_llm(api, config, state, now_ms, None)
@@ -137,7 +136,7 @@ pub fn plan_requests(
 pub fn plan_requests_with_llm(
     api: &dyn ServiceDeskApi,
     config: &Config,
-    state: &mut State,
+    state: &State,
     now_ms: i64,
     llm: Option<&dyn LlmClient>,
 ) -> Result<Vec<RequestAssessment>> {
@@ -163,7 +162,7 @@ pub fn plan_requests_with_llm(
 pub fn assess_request(
     api: &dyn ServiceDeskApi,
     config: &Config,
-    state: &mut State,
+    state: &State,
     request: &Request,
     comments: &[Comment],
     now_ms: i64,
@@ -191,42 +190,47 @@ pub fn assess_request(
         .or(record.linked_ticket_key.clone());
     let chat_nudge_sent = record.chat_nudge_sent_at_ms.is_some();
 
-    let fingerprint = comment_fingerprint(&request.key, comments);
-    let llm_decision =
-        if config.llm.enabled && classification_result.classification.needs_escalation() {
+    let llm_decision = if config.llm.enabled
+        && classification_result.classification.needs_escalation()
+    {
+        let input = TriageInput::from_request(
+            request,
+            comments,
+            config.llm.max_comments,
+            config.llm.max_body_chars,
+        );
+        let fingerprint = input.cache_key(&config.llm.model);
+        if let Some(client) = llm {
             if let Some(cached) = record
                 .llm_decision
                 .clone()
                 .filter(|decision| decision.fingerprint == fingerprint)
             {
                 Some(cached)
-            } else if let Some(client) = llm {
-                let input = TriageInput::from_request(
-                    request,
-                    comments,
-                    config.llm.max_comments,
-                    config.llm.max_body_chars,
-                );
-                match client.triage(&input) {
-                    Ok(verdict) => {
-                        let decision = LlmDecisionRecord {
-                            fingerprint,
-                            decision: verdict.decision,
-                            reason: verdict.reason,
-                            confidence_percent: verdict.confidence_percent,
-                            decided_at_ms: now_ms,
-                        };
-                        state.record_mut(&request.key).llm_decision = Some(decision.clone());
-                        Some(decision)
-                    }
-                    Err(_) => None,
-                }
             } else {
-                None
+                match client.triage(&input) {
+                    Ok(verdict) => Some(LlmDecisionRecord {
+                        fingerprint,
+                        decision: verdict.decision,
+                        reason: verdict.reason,
+                        confidence_percent: verdict.confidence_percent,
+                        decided_at_ms: now_ms,
+                    }),
+                    Err(error) => {
+                        eprintln!(
+                            "warning: LLM triage failed for {}: {error:#}; continuing with deterministic classification",
+                            request.key
+                        );
+                        None
+                    }
+                }
             }
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
     let llm_suppressed = config.llm.enabled
         && !config.llm.force_substantive(&request.key)
         && llm_decision.as_ref().is_some_and(|decision| {
@@ -919,6 +923,7 @@ mod tests {
     struct MockLlm {
         verdict: std::result::Result<TriageVerdict, String>,
         calls: std::cell::Cell<usize>,
+        inputs: RefCell<Vec<TriageInput>>,
     }
 
     impl MockLlm {
@@ -930,6 +935,7 @@ mod tests {
                     confidence_percent,
                 }),
                 calls: std::cell::Cell::new(0),
+                inputs: RefCell::new(Vec::new()),
             }
         }
 
@@ -937,13 +943,15 @@ mod tests {
             Self {
                 verdict: Err("LLM outage".to_owned()),
                 calls: std::cell::Cell::new(0),
+                inputs: RefCell::new(Vec::new()),
             }
         }
     }
 
     impl LlmClient for MockLlm {
-        fn triage(&self, _input: &TriageInput) -> Result<TriageVerdict> {
+        fn triage(&self, input: &TriageInput) -> Result<TriageVerdict> {
             self.calls.set(self.calls.get() + 1);
+            self.inputs.borrow_mut().push(input.clone());
             self.verdict
                 .clone()
                 .map_err(|message| anyhow::anyhow!(message))
@@ -1134,14 +1142,13 @@ mod tests {
             HashMap::new(),
         );
         for quiet in ["2026-12-18T12:00:00+0000", "2027-01-07T12:00:00+0000"] {
-            let assessments =
-                plan_requests(&api, &config, &mut State::default(), ms(quiet)).unwrap();
+            let assessments = plan_requests(&api, &config, &State::default(), ms(quiet)).unwrap();
             assert!(assessments[0].next_action.is_none());
         }
         let before = plan_requests(
             &api,
             &config,
-            &mut State::default(),
+            &State::default(),
             ms("2026-12-17T12:00:00+0000"),
         )
         .unwrap();
@@ -1152,7 +1159,7 @@ mod tests {
         let after = plan_requests(
             &api,
             &config,
-            &mut State::default(),
+            &State::default(),
             ms("2027-01-08T12:00:00+0000"),
         )
         .unwrap();
@@ -1171,7 +1178,7 @@ mod tests {
             vec![request("SD-1", created, "Medium", "Medium")],
             HashMap::new(),
         );
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);
         let assessment = &assessments[0];
         assert_eq!(assessment.classification, Classification::NeverAnswered);
@@ -1304,13 +1311,11 @@ mod tests {
             vec![request("SD-1", 0, "Medium", "Medium"), resolved, done],
             HashMap::new(),
         );
-        let assessments =
-            plan_requests(&api, &config, &mut State::default(), 10_000_000_000).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), 10_000_000_000).unwrap();
         assert_eq!(assessments.len(), 1);
         assert_eq!(assessments[0].request_key, "SD-1");
         config.service_desk.exclude_statuses.clear();
-        let assessments =
-            plan_requests(&api, &config, &mut State::default(), 10_000_000_000).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), 10_000_000_000).unwrap();
         assert_eq!(assessments.len(), 3);
     }
 
@@ -1324,7 +1329,7 @@ mod tests {
         );
         let api = MockApi::new(vec![request("SD-1", 1_000, "High", "High")], comments);
         let assessments =
-            plan_requests(&api, &config, &mut State::default(), 1_000_000_000_000).unwrap();
+            plan_requests(&api, &config, &State::default(), 1_000_000_000_000).unwrap();
         assert_eq!(
             assessments[0].classification,
             Classification::WaitingOnRequester
@@ -1351,7 +1356,7 @@ mod tests {
         );
         let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments)
             .with_fields("18", metadata());
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         let assessment = &assessments[0];
         assert!(assessment.reminder_sent);
         match &assessment.next_action {
@@ -1406,7 +1411,7 @@ mod tests {
             .team_channels
             .insert("Email".to_owned(), "email-channel@example.test".to_owned());
         let api = MockApi::new(vec![request], comments);
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         match &assessments[0].next_action {
             Some(EscalationAction::ChatNudge {
                 team,
@@ -1444,7 +1449,7 @@ mod tests {
             ],
         );
         let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments[0].linked_ticket_key.as_deref(), Some("SD-77"));
         assert!(matches!(
             assessments[0].next_action,
@@ -1452,7 +1457,7 @@ mod tests {
         ));
         let mut state = State::default();
         state.record_mut("SD-1").chat_nudge_sent_at_ms = Some(now);
-        let assessments = plan_requests(&api, &config, &mut state, now).unwrap();
+        let assessments = plan_requests(&api, &config, &state, now).unwrap();
         assert!(assessments[0].next_action.is_none());
     }
 
@@ -1865,26 +1870,26 @@ mod tests {
 
         let mut config = config();
         config.service_desk.included_reporters = vec![" Requester@Example.com ".to_owned()];
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);
         assert_eq!(assessments[0].request_key, "SD-1");
 
         config.service_desk.included_reporters = vec!["requester".to_owned()];
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);
 
         config.service_desk.included_reporters = vec!["Other Person".to_owned()];
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);
         assert_eq!(assessments[0].request_key, "SD-2");
 
         config.service_desk.include_unlisted_reporters = true;
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 2);
 
         config.service_desk.include_unlisted_reporters = false;
         config.service_desk.included_reporters = vec!["nobody@example.com".to_owned()];
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert!(assessments.is_empty());
     }
 
@@ -1908,13 +1913,13 @@ mod tests {
                 reason: "outside team".to_owned(),
                 date: chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
             });
-        let assessments = plan_requests(&api, &config, &mut State::default(), now).unwrap();
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);
         assert_eq!(assessments[0].request_key, "SD-2");
     }
 
     #[test]
-    fn llm_parked_decision_suppresses_and_caches_in_state() {
+    fn llm_parked_decision_suppresses_and_reuses_cached_state() {
         let mut config = config();
         config.llm.enabled = true;
         let created = ms("2026-12-01T12:00:00+0000");
@@ -1928,18 +1933,18 @@ mod tests {
             "Waiting on external vendor",
             90,
         );
-        let mut state = State::default();
-        let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&llm)).unwrap();
+        let state = State::default();
+        let assessments = plan_requests_with_llm(&api, &config, &state, now, Some(&llm)).unwrap();
         let assessment = &assessments[0];
         assert!(assessment.llm_suppressed);
         assert!(assessment.next_action.is_none());
         assert_eq!(assessment.classification, Classification::NeverAnswered);
         assert_eq!(llm.calls.get(), 1);
-        let stored = state.requests["SD-1"].llm_decision.as_ref().unwrap();
+        let stored = assessment.llm_decision.as_ref().unwrap();
         assert_eq!(stored.decision, LlmVerdict::ParkedNoReplyNeeded);
         assert_eq!(stored.reason, "Waiting on external vendor");
         assert_eq!(stored.confidence_percent, 90);
+        assert!(stored.fingerprint.contains(":model="));
         assert!(assessment.summary_line().contains("llm_suppressed=true"));
         assert!(
             assessment
@@ -1947,10 +1952,102 @@ mod tests {
                 .contains("llm_reason=Waiting on external vendor")
         );
 
+        let mut cached_state = State::default();
+        cached_state.record_mut("SD-1").llm_decision = Some(stored.clone());
         let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&llm)).unwrap();
+            plan_requests_with_llm(&api, &config, &cached_state, now, Some(&llm)).unwrap();
         assert!(assessments[0].llm_suppressed);
         assert_eq!(llm.calls.get(), 1);
+    }
+
+    #[test]
+    fn llm_cache_invalidates_on_new_public_comment() {
+        let mut config = config();
+        config.llm.enabled = true;
+        let created = ms("2026-12-01T12:00:00+0000");
+        let now = ms("2026-12-10T12:00:00+0000");
+        let first_comments = HashMap::from([(
+            "SD-1".to_owned(),
+            vec![comment(
+                "1",
+                "it@example.com",
+                2_000,
+                "The Ticket has been assigned to the responsible Team",
+            )],
+        )]);
+        let first_api = MockApi::new(
+            vec![request("SD-1", created, "Medium", "Medium")],
+            first_comments,
+        );
+        let llm = MockLlm::new(
+            LlmVerdict::ParkedNoReplyNeeded,
+            "Waiting on external vendor",
+            90,
+        );
+        let state = State::default();
+        let first = plan_requests_with_llm(&first_api, &config, &state, now, Some(&llm)).unwrap();
+        let stored = first[0].llm_decision.as_ref().unwrap().clone();
+        assert_eq!(llm.calls.get(), 1);
+
+        let mut cached_state = State::default();
+        cached_state.record_mut("SD-1").llm_decision = Some(stored.clone());
+        let cached =
+            plan_requests_with_llm(&first_api, &config, &cached_state, now, Some(&llm)).unwrap();
+        assert!(cached[0].llm_suppressed);
+        assert_eq!(llm.calls.get(), 1);
+
+        let updated_comments = HashMap::from([(
+            "SD-1".to_owned(),
+            vec![
+                comment(
+                    "1",
+                    "it@example.com",
+                    2_000,
+                    "The Ticket has been assigned to the responsible Team",
+                ),
+                comment("2", "requester@example.com", 3_000, "New follow-up"),
+            ],
+        )]);
+        let updated_api = MockApi::new(
+            vec![request("SD-1", created, "Medium", "Medium")],
+            updated_comments,
+        );
+        let updated =
+            plan_requests_with_llm(&updated_api, &config, &cached_state, now, Some(&llm)).unwrap();
+        assert_eq!(llm.calls.get(), 2);
+        assert_ne!(
+            updated[0].llm_decision.as_ref().unwrap().fingerprint,
+            stored.fingerprint
+        );
+    }
+
+    #[test]
+    fn cached_decision_is_ignored_when_llm_client_is_unavailable() {
+        let mut config = config();
+        config.llm.enabled = true;
+        let created = ms("2026-12-01T12:00:00+0000");
+        let now = ms("2026-12-10T12:00:00+0000");
+        let api = MockApi::new(
+            vec![request("SD-1", created, "Medium", "Medium")],
+            HashMap::new(),
+        );
+        let llm = MockLlm::new(
+            LlmVerdict::ParkedNoReplyNeeded,
+            "Waiting on external vendor",
+            99,
+        );
+        let initial =
+            plan_requests_with_llm(&api, &config, &State::default(), now, Some(&llm)).unwrap();
+        let mut cached_state = State::default();
+        cached_state.record_mut("SD-1").llm_decision =
+            Some(initial[0].llm_decision.as_ref().unwrap().clone());
+        let assessments = plan_requests_with_llm(&api, &config, &cached_state, now, None).unwrap();
+        assert!(!assessments[0].llm_suppressed);
+        assert!(assessments[0].llm_decision.is_none());
+        assert!(matches!(
+            assessments[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
     }
 
     #[test]
@@ -1964,9 +2061,8 @@ mod tests {
             HashMap::new(),
         );
         let low = MockLlm::new(LlmVerdict::ParkedNoReplyNeeded, "Probably parked", 79);
-        let mut state = State::default();
-        let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&low)).unwrap();
+        let state = State::default();
+        let assessments = plan_requests_with_llm(&api, &config, &state, now, Some(&low)).unwrap();
         assert!(!assessments[0].llm_suppressed);
         assert!(matches!(
             assessments[0].next_action,
@@ -1974,16 +2070,14 @@ mod tests {
         ));
 
         let threshold = MockLlm::new(LlmVerdict::ParkedNoReplyNeeded, "Confident", 80);
-        let mut state = State::default();
         let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&threshold)).unwrap();
+            plan_requests_with_llm(&api, &config, &state, now, Some(&threshold)).unwrap();
         assert!(assessments[0].llm_suppressed);
         assert!(assessments[0].next_action.is_none());
 
         let outage = MockLlm::failing();
-        let mut state = State::default();
         let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&outage)).unwrap();
+            plan_requests_with_llm(&api, &config, &state, now, Some(&outage)).unwrap();
         assert!(!assessments[0].llm_suppressed);
         assert!(assessments[0].llm_decision.is_none());
         assert!(matches!(
@@ -2009,19 +2103,21 @@ mod tests {
             "Waiting on external vendor",
             99,
         );
-        let mut state = State::default();
-        let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&llm)).unwrap();
-        assert!(!assessments[0].llm_suppressed);
+        let state = State::default();
+        let first = plan_requests_with_llm(&api, &config, &state, now, Some(&llm)).unwrap();
+        assert!(!first[0].llm_suppressed);
         assert!(matches!(
-            assessments[0].next_action,
+            first[0].next_action,
             Some(EscalationAction::Reminder { .. })
         ));
+        let cached = first[0].llm_decision.as_ref().unwrap().clone();
 
+        let mut cached_state = State::default();
+        cached_state.record_mut("SD-1").llm_decision = Some(cached);
         config.llm.enabled = false;
         config.llm.force_substantive_requests.clear();
         let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&llm)).unwrap();
+            plan_requests_with_llm(&api, &config, &cached_state, now, Some(&llm)).unwrap();
         assert!(!assessments[0].llm_suppressed);
         assert!(assessments[0].llm_decision.is_none());
         assert!(matches!(
@@ -2055,11 +2151,19 @@ mod tests {
             "Waiting on external vendor",
             93,
         );
-        let mut state = State::default();
-        let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&llm)).unwrap();
+        let state = State::default();
+        let assessments = plan_requests_with_llm(&api, &config, &state, now, Some(&llm)).unwrap();
         assert!(assessments[0].llm_suppressed);
         assert!(assessments[0].next_action.is_none());
+        let inputs = llm.inputs.borrow();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].prompt_text.contains("SD-206"));
+        assert!(
+            inputs[0]
+                .prompt_text
+                .contains("external vendor may take a while")
+        );
+        assert!(inputs[0].prompt_text.starts_with("<ticket>"));
     }
 
     #[test]
@@ -2101,9 +2205,8 @@ mod tests {
             "Needs a substantive public reply",
             95,
         );
-        let mut state = State::default();
-        let assessments =
-            plan_requests_with_llm(&api, &config, &mut state, now, Some(&llm)).unwrap();
+        let state = State::default();
+        let assessments = plan_requests_with_llm(&api, &config, &state, now, Some(&llm)).unwrap();
         assert_eq!(assessments.len(), 2);
         for assessment in assessments {
             assert!(!assessment.llm_suppressed);
@@ -2116,6 +2219,28 @@ mod tests {
                 Some(EscalationAction::Reminder { .. })
             ));
         }
+        let inputs = llm.inputs.borrow();
+        assert_eq!(inputs.len(), 2);
+        let triage_prompt = inputs
+            .iter()
+            .find(|input| input.prompt_text.contains("SD-189"))
+            .unwrap();
+        assert!(
+            triage_prompt
+                .prompt_text
+                .contains("The Ticket has been assigned to the responsible Team")
+        );
+        let followup_prompt = inputs
+            .iter()
+            .find(|input| input.prompt_text.contains("SD-241"))
+            .unwrap();
+        assert!(followup_prompt.prompt_text.contains("Details attached"));
+        assert!(followup_prompt.prompt_text.contains("[requester]"));
+        assert!(
+            !followup_prompt
+                .prompt_text
+                .contains("requester@example.com")
+        );
     }
 
     #[test]

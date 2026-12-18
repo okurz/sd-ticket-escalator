@@ -62,16 +62,22 @@ manually suppresses requests from audit, digest, reminders, linked tickets,
 nudges, and process tracking.
 
 Optional `[llm]` triage is disabled by default (`enabled = false`). When
-enabled and reachable, only public request summary/description and public
-comment text up to `max_comments` and `max_body_chars` are sent to an
-Ollama-compatible `/api/chat` endpoint. `base_url_file` can point to an
-untracked URL file such as `~/.secrets/llm_url`. Only confident
-`parked_no_reply_needed` decisions (>= 80%) suppress escalation; low
-confidence, errors, timeouts, malformed responses, or a missing endpoint fall
-open to deterministic classification. Decisions are cached in state by request
-key and last public comment id/checksum, shown in audit/digest, and can be
-overridden per request with `force_substantive_requests` or by disabling LLM
-triage.
+enabled and reachable, the `/api/chat` payload includes the ticket key,
+summary, impact/urgency/team labels, optional description, and the last
+`max_comments` public non-escalation-marker comments prefixed only with
+`[requester]` or `[support]` role labels; each field is bounded by
+`max_body_chars`. Internal comments, comment author personal fields, and tokens
+are not included, but free-text ticket fields can themselves contain personal
+data or email addresses. `base_url_file` can point to an untracked URL file
+such as `~/.secrets/llm_url`. Only confident
+`parked_no_reply_needed` decisions (>= 80%) suppress all escalation actions;
+low confidence, errors, timeouts, malformed responses, or a missing endpoint
+fall open to deterministic classification. Decisions are cached in state by
+the full prompt fingerprint (request key, last public comment id/checksum,
+system prompt, and bounded ticket text) plus model, shown in audit/digest, and
+can be overridden
+per request with `force_substantive_requests` or by disabling LLM triage.
+
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer
 examples are in `doc/deployment.md` and `contrib/systemd/`.

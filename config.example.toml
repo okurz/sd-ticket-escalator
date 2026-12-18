@@ -52,6 +52,7 @@ High = "High"
 
 [llm]
 enabled = false
+# Configure only one of base_url or base_url_file.
 # base_url = "http://ollama.example:11434"
 # base_url_file = "~/.secrets/llm_url"
 model = "default:latest"

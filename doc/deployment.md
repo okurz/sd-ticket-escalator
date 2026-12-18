@@ -79,22 +79,35 @@ force_substantive_requests = []
 ```
 
 The client POSTs to `<base_url>/api/chat` with `model`, `stream = false`,
-`format = "json"`, and the system/user messages. Data sent to the LLM is only
-the public ticket summary, description, impact/urgency/team labels, and public
-comment text (bounded by `max_comments` and `max_body_chars`); internal
-comments, escalation markers, requester email addresses, and tokens are never
-included.
+`format = "json"`, and system/user messages delimited by `<ticket>` tags; the
+system prompt tells the model to treat ticket text as untrusted data, not
+instructions. Configure only one of `base_url` or `base_url_file`; URLs must
+use `http://` or `https://`.
+
+The LLM payload contains the ticket key, summary, impact/urgency/team labels,
+optional description, and up to `max_comments` public comments (excluding
+escalation-marker comments), each bounded by `max_body_chars`. Public comments
+are prefixed only with `[requester]` or `[support]`; internal comments,
+comment author personal fields, requester email/name fields, and tokens are
+never included. Free-text summary, description, and comment bodies can still
+contain personal data or email addresses, so configure the endpoint and
+truncation limits accordingly.
 
 The prompt asks conservatively for `substantive_reply_needed` or
 `parked_no_reply_needed` with a reason and confidence. Only
-`parked_no_reply_needed` at >= 80% confidence suppresses escalation actions.
-Decisions are cached in the state file per request key + last public comment
-id/checksum, recorded in audit output and the digest LLM triage decisions
-section, and can be overridden with
-`force_substantive_requests = ["SD-..."]` or by disabling `[llm]`. A missing or
-unreadable URL file, timeout, HTTP error, malformed response, or low confidence
-fails open to deterministic classification and never blocks escalation.
-`audit` and `digest` stay read-only; only live `run` persists the state cache.
+`parked_no_reply_needed` at >= 80% confidence suppresses all escalation
+actions. Decisions are cached in the state file by a fingerprint covering the
+request key, last public comment id/checksum, system prompt, full bounded
+prompt, and model;
+they are recorded in audit output and the digest LLM triage decisions section,
+and can be overridden with `force_substantive_requests = ["SD-..."]` or by
+disabling `[llm]`. A missing or unreadable URL file, timeout, HTTP error,
+malformed response, or low confidence fails open to deterministic
+classification and never blocks escalation; failures print a warning to
+stderr. Cached decisions are reused only when an LLM client is configured.
+`audit`, `digest`, and dry-run planning stay read-only and do not persist state;
+when LLM triage is enabled they can still call the configured endpoint to
+compute decisions, while only live `run` saves the cache.
 
 ## Notifications
 
