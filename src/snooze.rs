@@ -4,29 +4,110 @@ use crate::classify::{ESCALATION_MARKER_PREFIX, TRIAGE_NOTICE_PHRASE};
 use crate::sd::{ApiUser, Comment};
 
 pub const PROJECT_LINK: &str = "[sd-ticket-escalator|https://github.com/okurz/sd-ticket-escalator]";
-pub const SNOOZE_INSTRUCTION: &str = "Reply on the request with: don't remind before YYYY-MM-DD";
-
-const DIRECTIVE_PHRASE: &str = "don't remind before";
+pub const SNOOZE_INSTRUCTION: &str =
+    "To pause reminders, reply on the request with: don't remind before YYYY-MM-DD";
 
 pub fn parse_directive(body: &str) -> Option<NaiveDate> {
-    let normalized = body.replace('’', "'").to_lowercase();
+    let normalized = body.replace(['’', '‘'], "'").to_lowercase();
+    let tokens = tokenize(&normalized);
     let mut latest = None;
-    let mut search_from = 0;
-    while let Some(relative) = normalized[search_from..].find(DIRECTIVE_PHRASE) {
-        let phrase_end = search_from + relative + DIRECTIVE_PHRASE.len();
-        let token: String = normalized[phrase_end..]
-            .trim_start_matches(|ch: char| {
-                ch.is_whitespace() || matches!(ch, ':' | '*' | '_' | '(' | '`')
-            })
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-            .collect();
-        if let Some(date) = parse_iso_date(&token) {
+    let mut index = 0;
+    while index < tokens.len() {
+        if let Some(phrase_end) = directive_phrase_end(&tokens, index)
+            && let Some(date) = tokens
+                .get(phrase_end)
+                .and_then(|token| parse_iso_date(token))
+        {
             latest = Some(date);
         }
-        search_from = phrase_end;
+        index += 1;
     }
     latest
+}
+
+fn tokenize(normalized: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in normalized.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            current.push(ch);
+        } else if ch == '\'' {
+            continue;
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn directive_phrase_end(tokens: &[String], start: usize) -> Option<usize> {
+    let first = tokens.get(start)?;
+    let mut index =
+        if first.as_str() == "do" && tokens.get(start + 1).is_some_and(|word| word == "not") {
+            start + 2
+        } else if word_matches(first, "dont") {
+            start + 1
+        } else {
+            return None;
+        };
+    if !tokens
+        .get(index)
+        .is_some_and(|word| word_matches(word, "remind"))
+    {
+        return None;
+    }
+    index += 1;
+    if tokens
+        .get(index)
+        .is_some_and(|word| matches!(word.as_str(), "me" | "us"))
+    {
+        index += 1;
+    }
+    if !tokens
+        .get(index)
+        .is_some_and(|word| word_matches(word, "before"))
+    {
+        return None;
+    }
+    Some(index + 1)
+}
+
+fn word_matches(actual: &str, expected: &str) -> bool {
+    actual == expected
+        || (actual.len() >= 4 && expected.len() >= 4 && edit_distance_at_most_one(actual, expected))
+}
+
+fn edit_distance_at_most_one(left: &str, right: &str) -> bool {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    let (mut left_index, mut right_index, mut edits) = (0, 0, 0);
+    while left_index < left.len() && right_index < right.len() {
+        if left[left_index] == right[right_index] {
+            left_index += 1;
+            right_index += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        match left.len().cmp(&right.len()) {
+            std::cmp::Ordering::Greater => left_index += 1,
+            std::cmp::Ordering::Less => right_index += 1,
+            std::cmp::Ordering::Equal => {
+                left_index += 1;
+                right_index += 1;
+            }
+        }
+    }
+    edits += (left.len() - left_index) + (right.len() - right_index);
+    edits <= 1
 }
 
 pub fn latest_snooze_directive(comments: &[Comment], acting_account: &str) -> Option<NaiveDate> {
@@ -135,6 +216,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_fuzzy_directive_variants() {
+        for (body, expected) in [
+            ("Please do not remind me before 2027-04-01", "2027-04-01"),
+            ("dont remind before 2027-04-02", "2027-04-02"),
+            ("do not remind us before 2027-04-03", "2027-04-03"),
+            ("don't remid before 2027-04-04", "2027-04-04"),
+            ("don't remind befor 2027-04-05", "2027-04-05"),
+            ("don’t  remind\n me\tbefore 2027-04-06", "2027-04-06"),
+            ("DON'T REMIND ME BEFORE 2027-04-07", "2027-04-07"),
+        ] {
+            assert_eq!(parse_directive(body), Some(date(expected)), "body: {body}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_dates_placeholders_and_incomplete_directives() {
         for body in [
             "Reply on the request with: don't remind before YYYY-MM-DD",
@@ -143,7 +239,9 @@ mod tests {
             "don't remind before 2027-1-5",
             "don't remind before 20270115",
             "don't remind 2027-01-15",
+            "don't remind me 2027-01-15",
             "please remind before 2027-01-15",
+            "do not forget before 2027-01-15",
         ] {
             assert_eq!(parse_directive(body), None, "body: {body}");
         }
@@ -301,6 +399,7 @@ mod tests {
         let footer = automated_footer();
         assert!(footer.contains(PROJECT_LINK));
         assert!(footer.contains(SNOOZE_INSTRUCTION));
+        assert!(footer.contains("To pause reminders"));
         assert!(footer.contains("don't remind before YYYY-MM-DD"));
     }
 }

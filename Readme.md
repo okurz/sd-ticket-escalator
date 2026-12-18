@@ -45,7 +45,8 @@ individual mentions. The linked escalation ticket uses the fallback addressee
 because the first reminder went unanswered.
 
 A public human comment on a request can pause all escalation actions with
-`don't remind before YYYY-MM-DD` (case-insensitive). For example,
+`don't remind before YYYY-MM-DD` (case-insensitive). Common wording variants
+such as `do not remind me before` and minor typos are accepted. For example,
 `don't remind before 2027-01-15` suppresses actions through 2027-01-14 and
 allows them again on 2027-01-15 in the `[runtime] timezone`. The latest valid
 directive wins and classification/audit output stays visible. Automated

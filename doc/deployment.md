@@ -29,7 +29,8 @@ repository.
 - `[escalation] quiet_periods` lists recurring `MM-DD..MM-DD` ranges
   (default `["12-18..01-07"]`); matching local dates suppress all escalations
   and are excluded from business-day ages.
-- A public human comment `don't remind before YYYY-MM-DD` (case-insensitive)
+- A public human comment `don't remind before YYYY-MM-DD` (case-insensitive,
+  with fuzzy wording/typo matching such as `do not remind me before`)
   suppresses all escalation actions for that request through the day before
   the date in `[runtime] timezone`; the latest valid directive wins and
   classification/audit output stays visible. Internal comments, the configured
