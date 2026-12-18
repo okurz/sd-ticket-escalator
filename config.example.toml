@@ -27,6 +27,9 @@ High = 2
 Medium = 3
 Low = 5
 
+[escalation.team_mentions]
+# Infra = "@infra-team"
+
 [escalation.linked_ticket]
 skip_low_impact = true
 

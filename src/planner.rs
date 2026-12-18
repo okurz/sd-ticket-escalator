@@ -180,6 +180,7 @@ pub fn assess_request(
             Some(EscalationAction::Reminder {
                 request_key: request.key.clone(),
                 body: reminder_comment_body(
+                    config,
                     request,
                     &url,
                     age_days,
@@ -479,24 +480,58 @@ fn local_date(ms: i64, timezone: &str) -> Result<chrono::NaiveDate> {
 }
 
 pub fn reminder_comment_body(
+    config: &Config,
     request: &Request,
     url: &str,
     age_days: u32,
     threshold_days: u32,
     classification: &Classification,
 ) -> String {
-    let mention = request
-        .assignee()
-        .map(|assignee| format!("@{assignee} "))
-        .unwrap_or_default();
+    let addressee = reminder_addressee(config, request);
     format!(
-        "{mention}Automated reminder from sd-ticket-escalator: {} has no substantive public reply after {} days (threshold {} business days; state: {}). Please provide a concrete update on next steps or confirm the request is waiting on the requester.\n{}",
+        "{addressee}Automated reminder from sd-ticket-escalator: {} has had no substantive public reply from the Service Desk for {} days (threshold {} business days; state: {}). Please provide a concrete update on next steps, or confirm the request is waiting on the requester. If this request belongs to another team, please assign it to the responsible team.\n{}",
         url,
         age_days,
         threshold_days,
         classification.label(),
         REMINDER_MARKER
     )
+}
+
+fn reminder_addressee(config: &Config, request: &Request) -> String {
+    let teams = request.components();
+    if let Some(mention) = teams
+        .iter()
+        .find_map(|team| config.escalation.team_mentions.get(team))
+    {
+        return format!("{} ", mention.trim());
+    }
+    if let Some(assignee) = individual_assignee(config, request) {
+        return format!("@{assignee} ");
+    }
+    if teams.is_empty() {
+        "Service Desk team: ".to_owned()
+    } else {
+        format!("Service Desk team ({}): ", teams.join(", "))
+    }
+}
+
+fn individual_assignee(config: &Config, request: &Request) -> Option<String> {
+    let assignee = request.assignee()?;
+    let assignee = assignee.trim();
+    let is_organization = config
+        .service_desk
+        .included_organizations
+        .iter()
+        .any(|organization| organization.eq_ignore_ascii_case(assignee));
+    if assignee.is_empty()
+        || assignee.eq_ignore_ascii_case("unassigned")
+        || assignee.chars().any(char::is_whitespace)
+        || is_organization
+    {
+        return None;
+    }
+    Some(assignee.to_owned())
 }
 
 pub fn linked_ticket_description(
@@ -960,12 +995,97 @@ mod tests {
         match &assessment.next_action {
             Some(EscalationAction::Reminder { request_key, body }) => {
                 assert_eq!(request_key, "SD-1");
+                assert!(body.starts_with("Service Desk team (Email): "));
+                assert!(!body.contains("@Assignee One"));
                 assert!(body.contains(REMINDER_MARKER));
-                assert!(body.contains("@Assignee One"));
                 assert!(body.contains("threshold 3"));
             }
             other => panic!("unexpected action {other:?}"),
         }
+    }
+
+    #[test]
+    fn reminder_uses_configured_team_mention_over_assignee() {
+        let mut config = config();
+        config
+            .escalation
+            .team_mentions
+            .insert("Email".to_owned(), "@email-team".to_owned());
+        let mut request = request("SD-1", 0, "Medium", "Medium");
+        set_assignee(&mut request, "okurz");
+        let body = reminder_comment_body(
+            &config,
+            &request,
+            "https://sd.example.com/SD-1",
+            5,
+            3,
+            &Classification::NeverAnswered,
+        );
+        assert!(body.starts_with("@email-team Automated reminder"));
+    }
+
+    #[test]
+    fn reminder_mentions_individual_assignee_when_no_team_mention() {
+        let config = config();
+        let mut request = request("SD-1", 0, "Medium", "Medium");
+        set_assignee(&mut request, "okurz");
+        let body = reminder_comment_body(
+            &config,
+            &request,
+            "https://sd.example.com/SD-1",
+            5,
+            3,
+            &Classification::NeverAnswered,
+        );
+        assert!(body.starts_with("@okurz Automated reminder"));
+    }
+
+    #[test]
+    fn reminder_does_not_mention_shared_organization_as_assignee() {
+        let mut config = config();
+        config
+            .service_desk
+            .included_organizations
+            .push("OSD Admins".to_owned());
+        let mut request = request("SD-1", 0, "Medium", "Medium");
+        set_assignee(&mut request, "OSD Admins");
+        let body = reminder_comment_body(
+            &config,
+            &request,
+            "https://sd.example.com/SD-1",
+            5,
+            3,
+            &Classification::NeverAnswered,
+        );
+        assert!(body.starts_with("Service Desk team (Email): "));
+        assert!(!body.contains("@OSD Admins"));
+    }
+
+    #[test]
+    fn reminder_addresses_service_desk_when_component_and_assignee_are_missing() {
+        let config = config();
+        let mut request = request("SD-1", 0, "Medium", "Medium");
+        request
+            .request_field_values
+            .retain(|field| field.field_id != "components" && field.field_id != "assignee");
+        let body = reminder_comment_body(
+            &config,
+            &request,
+            "https://sd.example.com/SD-1",
+            5,
+            3,
+            &Classification::NeverAnswered,
+        );
+        assert!(body.starts_with("Service Desk team: Automated reminder"));
+    }
+
+    fn set_assignee(request: &mut Request, assignee: &str) {
+        let field = request
+            .request_field_values
+            .iter_mut()
+            .find(|field| field.field_id == "assignee")
+            .expect("fixture has assignee");
+        field.value = json!(assignee);
     }
 
     #[test]

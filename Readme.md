@@ -37,6 +37,11 @@ notification settings. Default paths: config
 (default `["12-18..01-07"]`); matching dates suppress all escalation actions
 and do not count as business days.
 
+Reminder comments address the configured `[escalation.team_mentions]` for the
+request component when present, else an individual assignee, else the Service
+Desk team for the component. Shared organizations and missing assignees are not
+treated as individual mentions.
+
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer
 examples are in `doc/deployment.md` and `contrib/systemd/`.

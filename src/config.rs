@@ -117,6 +117,7 @@ pub struct EscalationConfig {
     pub quiet_periods: Vec<QuietPeriod>,
     pub threshold_days_by_impact: BTreeMap<String, u32>,
     pub threshold_days_by_urgency: BTreeMap<String, u32>,
+    pub team_mentions: BTreeMap<String, String>,
     pub linked_ticket_offset_days: u32,
     pub chat_nudge_offset_days: u32,
     pub linked_ticket: LinkedTicketConfig,
@@ -139,6 +140,7 @@ impl Default for EscalationConfig {
                 ("Medium".to_owned(), 3),
                 ("Low".to_owned(), 5),
             ]),
+            team_mentions: BTreeMap::new(),
             linked_ticket_offset_days: 5,
             chat_nudge_offset_days: 10,
             linked_ticket: LinkedTicketConfig::default(),
@@ -337,6 +339,7 @@ mod tests {
             config.escalation.quiet_periods,
             vec![QuietPeriod::parse("12-18..01-07").unwrap()]
         );
+        assert!(config.escalation.team_mentions.is_empty());
         assert_eq!(config.escalation.linked_ticket_offset_days, 5);
         assert_eq!(config.escalation.chat_nudge_offset_days, 10);
         assert_eq!(
