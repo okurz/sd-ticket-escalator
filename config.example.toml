@@ -7,6 +7,10 @@ token_file = "~/.config/sd-ticket-escalator/token"
 acting_account = "bot@example.com"
 included_reporters = []
 included_organizations = []
+include_unlisted_reporters = false
+# ignored_requests = [
+#   { key = "SD-206", reason = "external reporter", date = "2026-12-17" },
+# ]
 exclude_statuses = ["Canceled", "Closed", "Done", "Resolved"]
 
 [escalation]
@@ -45,6 +49,17 @@ High = "High"
 Low = "Medium"
 Medium = "High"
 High = "High"
+
+[llm]
+enabled = false
+# Configure only one of base_url or base_url_file.
+# base_url = "http://ollama.example:11434"
+# base_url_file = "~/.secrets/llm_url"
+model = "default:latest"
+timeout_seconds = 20
+max_comments = 20
+max_body_chars = 4000
+# force_substantive_requests = ["SD-241"]
 
 [notifications]
 backend = "slack_webhook"

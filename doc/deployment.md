@@ -45,6 +45,70 @@ repository.
 - Low-impact requests skip the linked ticket unless `skip_low_impact` is
   disabled.
 
+## Scope filtering and manual suppression
+
+`[service_desk] included_reporters` matches reporter values normalized with
+trimmed case-insensitive comparison against email address, API name, display
+name, and email local-part. An empty list keeps the historic all-requesters
+behavior; `include_unlisted_reporters = true` explicitly disables filtering
+when a list is configured. Keep the concrete roster in the untracked local
+config, not the repository.
+
+Organization membership is not enforced; use the reporter allowlist instead.
+
+`[service_desk] ignored_requests` entries require `key`, `reason`, and an
+ISO-8601 `date` (`YYYY-MM-DD`). Ignored requests are omitted from audit,
+digest, process problem instances (`process-update` too), reminders, linked
+tickets, and chat nudges.
+
+## Optional LLM triage
+
+`[llm]` is opt-in and defaults to `enabled = false`. Example local override:
+
+```toml
+[llm]
+enabled = true
+# Either configure base_url directly or keep the URL in an untracked file:
+# base_url = "http://ollama.example:11434"
+base_url_file = "~/.secrets/llm_url"
+model = "default:latest"
+timeout_seconds = 20
+max_comments = 20
+max_body_chars = 4000
+force_substantive_requests = []
+```
+
+The client POSTs to `<base_url>/api/chat` with `model`, `stream = false`,
+`format = "json"`, and system/user messages delimited by `<ticket>` tags; the
+system prompt tells the model to treat ticket text as untrusted data, not
+instructions. Configure only one of `base_url` or `base_url_file`; URLs must
+use `http://` or `https://`.
+
+The LLM payload contains the ticket key, summary, impact/urgency/team labels,
+optional description, and up to `max_comments` public comments (excluding
+escalation-marker comments), each bounded by `max_body_chars`. Public comments
+are prefixed only with `[requester]` or `[support]`; internal comments,
+comment author personal fields, requester email/name fields, and tokens are
+never included. Free-text summary, description, and comment bodies can still
+contain personal data or email addresses, so configure the endpoint and
+truncation limits accordingly.
+
+The prompt asks conservatively for `substantive_reply_needed` or
+`parked_no_reply_needed` with a reason and confidence. Only
+`parked_no_reply_needed` at >= 80% confidence suppresses all escalation
+actions. Decisions are cached in the state file by a fingerprint covering the
+request key, last public comment id/checksum, system prompt, full bounded
+prompt, and model; they are recorded in audit output and the digest LLM triage
+decisions section, and can be overridden with
+`force_substantive_requests = ["SD-..."]` or by
+disabling `[llm]`. A missing or unreadable URL file, timeout, HTTP error,
+malformed response, or low confidence fails open to deterministic
+classification and never blocks escalation; failures print a warning to
+stderr. Cached decisions are reused only when an LLM client is configured.
+`audit`, `digest`, and dry-run planning stay read-only and do not persist state;
+when LLM triage is enabled they can still call the configured endpoint to
+compute decisions, while only live `run` saves the cache.
+
 ## Notifications
 
 `[notifications] backend` selects one of:
