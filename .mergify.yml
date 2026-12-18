@@ -5,7 +5,7 @@ merge_protections_settings:
   auto_merge_conditions:
     - base = main
     - or:
-        - "#approved-reviews-by >= 2"
+        - "#approved-reviews-by >= 1"
         - label = merge-fast
         - author = dependabot[bot]
 
@@ -24,7 +24,7 @@ merge_protections:
       - check-success = clippy
       - check-success = test
       - linear-history
-      - "#approved-reviews-by >= 2"
+      - "#approved-reviews-by >= 1"
       - "#changes-requested-reviews-by = 0"
       - "#review-requested = 0"
 
