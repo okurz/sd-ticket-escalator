@@ -29,6 +29,12 @@ repository.
 - `[escalation] quiet_periods` lists recurring `MM-DD..MM-DD` ranges
   (default `["12-18..01-07"]`); matching local dates suppress all escalations
   and are excluded from business-day ages.
+- A public human comment `don't remind before YYYY-MM-DD` (case-insensitive)
+  suppresses all escalation actions for that request through the day before
+  the date in `[runtime] timezone`; the latest valid directive wins and
+  classification/audit output stays visible. Internal comments, the configured
+  acting account, and escalation-marker/triage-notice comments are ignored;
+  automated comments include a footer with the instruction and project link.
 - Reminder events are recorded in the local state file and summarized in the
   digest's process problem section. `process-update` prints the proposed
   consolidated tracking comment from pending events.

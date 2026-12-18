@@ -44,6 +44,13 @@ component. Shared organizations and missing assignees are not treated as
 individual mentions. The linked escalation ticket uses the fallback addressee
 because the first reminder went unanswered.
 
+A public human comment on a request can pause all escalation actions with
+`don't remind before YYYY-MM-DD` (case-insensitive). For example,
+`don't remind before 2027-01-15` suppresses actions through 2027-01-14 and
+allows them again on 2027-01-15 in the `[runtime] timezone`. The latest valid
+directive wins and classification/audit output stays visible. Automated
+reminder and process-update comments include a footer with this instruction
+and the project link.
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer
 examples are in `doc/deployment.md` and `contrib/systemd/`.
