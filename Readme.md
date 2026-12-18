@@ -38,9 +38,11 @@ notification settings. Default paths: config
 and do not count as business days.
 
 Reminder comments address the configured `[escalation.team_mentions]` for the
-request component when present, else an individual assignee, else the Service
-Desk team for the component. Shared organizations and missing assignees are not
-treated as individual mentions.
+request component when present, else an individual assignee, else
+`[escalation] fallback_addressee`, else the Service Desk team for the
+component. Shared organizations and missing assignees are not treated as
+individual mentions. The linked escalation ticket uses the fallback addressee
+because the first reminder went unanswered.
 
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer

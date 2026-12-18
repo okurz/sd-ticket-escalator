@@ -27,6 +27,7 @@ pub enum EscalationAction {
         payload: CreateRequestPayload,
         age_days: u32,
         threshold_days: u32,
+        addressee: String,
     },
     ChatNudge {
         request_key: String,
@@ -316,9 +317,11 @@ fn build_linked_ticket_action(
     }
     let summary = format!("Reminder for {}: {}", request.key, request.summary());
     fields.insert("summary".to_owned(), json!(summary));
+    let addressee = fallback_addressee(config, request);
     fields.insert(
         "description".to_owned(),
         json!(linked_ticket_description(
+            &addressee,
             request,
             url,
             age_days,
@@ -341,6 +344,7 @@ fn build_linked_ticket_action(
         },
         age_days,
         threshold_days,
+        addressee,
     })
 }
 
@@ -391,9 +395,11 @@ pub fn execute_action(
             payload,
             age_days,
             threshold_days,
+            addressee,
         } => {
             let created = api.create_request(payload)?;
             let body = linked_ticket_comment_body(
+                addressee,
                 request_key,
                 &created.issue_key,
                 *age_days,
@@ -509,6 +515,17 @@ fn reminder_addressee(config: &Config, request: &Request) -> String {
     if let Some(assignee) = individual_assignee(config, request) {
         return format!("@{assignee} ");
     }
+    fallback_addressee(config, request)
+}
+
+fn fallback_addressee(config: &Config, request: &Request) -> String {
+    if let Some(fallback) = config.escalation.fallback_addressee.as_deref() {
+        let fallback = fallback.trim();
+        if !fallback.is_empty() {
+            return format!("{fallback} ");
+        }
+    }
+    let teams = request.components();
     if teams.is_empty() {
         "Service Desk team: ".to_owned()
     } else {
@@ -535,6 +552,7 @@ fn individual_assignee(config: &Config, request: &Request) -> Option<String> {
 }
 
 pub fn linked_ticket_description(
+    addressee: &str,
     request: &Request,
     url: &str,
     age_days: u32,
@@ -543,7 +561,7 @@ pub fn linked_ticket_description(
     urgency: Option<&str>,
 ) -> String {
     format!(
-        "Linked higher-priority reminder for SD request {}.\n\nOriginal request: {} - {} ({})\nOriginal impact: {}; original urgency: {}\nReason: no substantive public reply after {} days (threshold {} business days).\nThis ticket links back to {} and keeps the original history in one place.",
+        "{addressee}Linked higher-priority reminder for SD request {}.\n\nOriginal request: {} - {} ({})\nOriginal impact: {}; original urgency: {}\nReason: no substantive public reply after {} days (threshold {} business days).\nThis ticket links back to {} and keeps the original history in one place.",
         request.key,
         request.key,
         request.summary(),
@@ -557,13 +575,14 @@ pub fn linked_ticket_description(
 }
 
 pub fn linked_ticket_comment_body(
+    addressee: &str,
     original_key: &str,
     new_key: &str,
     age_days: u32,
     threshold_days: u32,
 ) -> String {
     format!(
-        "Linked higher-priority reminder ticket {new_key} created for {original_key} after {age_days} days without substantive public reply (threshold {threshold_days} business days).\n{LINKED_TICKET_MARKER} {new_key}"
+        "{addressee}Linked higher-priority reminder ticket {new_key} created for {original_key} after {age_days} days without substantive public reply (threshold {threshold_days} business days).\n{LINKED_TICKET_MARKER} {new_key}"
     )
 }
 
@@ -1041,6 +1060,26 @@ mod tests {
     }
 
     #[test]
+    fn reminder_uses_fallback_addressee_when_assignee_is_unusable() {
+        let mut config = config();
+        config.escalation.fallback_addressee =
+            Some("Service Desk SUSE (servicedesk@example.test)".to_owned());
+        let mut request = request("SD-1", 0, "Medium", "Medium");
+        set_assignee(&mut request, "OSD Admins");
+        let body = reminder_comment_body(
+            &config,
+            &request,
+            "https://sd.example.com/SD-1",
+            5,
+            3,
+            &Classification::NeverAnswered,
+        );
+        assert!(
+            body.starts_with("Service Desk SUSE (servicedesk@example.test) Automated reminder")
+        );
+    }
+
+    #[test]
     fn reminder_does_not_mention_shared_organization_as_assignee() {
         let mut config = config();
         config
@@ -1127,7 +1166,8 @@ mod tests {
 
     #[test]
     fn plans_linked_ticket_after_reminder_with_upgraded_priority() {
-        let config = config();
+        let mut config = config();
+        config.escalation.fallback_addressee = Some("Service Desk SUSE".to_owned());
         let created = ms("2026-12-01T12:00:00+0000");
         let reminder_ms = ms("2026-12-10T12:00:00+0000");
         let now = ms("2026-12-17T12:00:00+0000");
@@ -1169,6 +1209,7 @@ mod tests {
                 let description = payload.request_field_values["description"]
                     .as_str()
                     .unwrap();
+                assert!(description.starts_with("Service Desk SUSE Linked higher-priority"));
                 assert!(description.contains("SD-1"));
                 assert!(description.contains("threshold 3 business days"));
             }
@@ -1273,12 +1314,18 @@ mod tests {
             },
             age_days: 10,
             threshold_days: 3,
+            addressee: "Service Desk team: ".to_owned(),
         };
         execute_action(&api, &notifier, &mut state, &linked, now).unwrap();
         assert_eq!(api.created.borrow().len(), 1);
         assert_eq!(
             state.requests["SD-1"].linked_ticket_key.as_deref(),
             Some("SD-99")
+        );
+        assert!(
+            api.added_comments.borrow()[1]
+                .1
+                .starts_with("Service Desk team: ")
         );
         assert!(api.added_comments.borrow()[1].1.contains("SD-99"));
 

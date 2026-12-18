@@ -30,6 +30,9 @@ Low = 5
 [escalation.team_mentions]
 # Infra = "@infra-team"
 
+# Used when no individual assignee is usable and after an unanswered reminder.
+# fallback_addressee = "Service Desk team"
+
 [escalation.linked_ticket]
 skip_low_impact = true
 
