@@ -14,6 +14,7 @@ pub struct Config {
     pub escalation: EscalationConfig,
     pub notifications: NotificationsConfig,
     pub runtime: RuntimeConfig,
+    pub llm: LlmConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -25,6 +26,8 @@ pub struct ServiceDeskConfig {
     pub acting_account: String,
     pub included_reporters: Vec<String>,
     pub included_organizations: Vec<String>,
+    pub include_unlisted_reporters: bool,
+    pub ignored_requests: Vec<IgnoredRequest>,
     pub exclude_statuses: Vec<String>,
 }
 
@@ -37,6 +40,8 @@ impl Default for ServiceDeskConfig {
             acting_account: "bot@example.com".to_owned(),
             included_reporters: Vec::new(),
             included_organizations: Vec::new(),
+            include_unlisted_reporters: false,
+            ignored_requests: Vec::new(),
             exclude_statuses: vec![
                 "Canceled".to_owned(),
                 "Closed".to_owned(),
@@ -50,6 +55,105 @@ impl Default for ServiceDeskConfig {
 impl ServiceDeskConfig {
     pub fn token_path(&self) -> Result<PathBuf> {
         expand_tilde(&self.token_file)
+    }
+
+    pub fn is_ignored(&self, request_key: &str) -> bool {
+        self.ignored_requests
+            .iter()
+            .any(|entry| entry.key.eq_ignore_ascii_case(request_key.trim()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoredRequest {
+    pub key: String,
+    pub reason: String,
+    pub date: NaiveDate,
+}
+
+impl<'de> Deserialize<'de> for IgnoredRequest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawIgnoredRequest {
+            key: String,
+            reason: String,
+            date: String,
+        }
+
+        let raw = RawIgnoredRequest::deserialize(deserializer)?;
+        let key = raw.key.trim();
+        if key.is_empty() {
+            return Err(serde::de::Error::custom("ignored request key is empty"));
+        }
+        let reason = raw.reason.trim();
+        if reason.is_empty() {
+            return Err(serde::de::Error::custom("ignored request reason is empty"));
+        }
+        let date = NaiveDate::parse_from_str(raw.date.trim(), "%Y-%m-%d")
+            .map_err(|error| serde::de::Error::custom(format!("invalid date: {error}")))?;
+        Ok(Self {
+            key: key.to_owned(),
+            reason: reason.to_owned(),
+            date,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub base_url_file: Option<PathBuf>,
+    pub model: String,
+    pub timeout_seconds: u64,
+    pub max_comments: usize,
+    pub max_body_chars: usize,
+    pub force_substantive_requests: Vec<String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            base_url_file: None,
+            model: "default:latest".to_owned(),
+            timeout_seconds: 20,
+            max_comments: 20,
+            max_body_chars: 4_000,
+            force_substantive_requests: Vec::new(),
+        }
+    }
+}
+
+impl LlmConfig {
+    pub fn resolve_base_url(&self) -> Result<Option<String>> {
+        let direct = self.base_url.trim();
+        if !direct.is_empty() {
+            return Ok(Some(direct.trim_end_matches('/').to_owned()));
+        }
+        let Some(path) = &self.base_url_file else {
+            return Ok(None);
+        };
+        let path = expand_tilde(path)?;
+        let url = fs::read_to_string(&path)
+            .with_context(|| format!("reading LLM URL file {}", path.display()))?;
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(anyhow!("LLM URL file {} is empty", path.display()));
+        }
+        Ok(Some(url.trim_end_matches('/').to_owned()))
+    }
+
+    pub fn force_substantive(&self, request_key: &str) -> bool {
+        self.force_substantive_requests
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case(request_key.trim()))
     }
 }
 
@@ -328,6 +432,14 @@ mod tests {
         assert_eq!(config.service_desk.acting_account, "bot@example.com");
         assert!(config.service_desk.included_reporters.is_empty());
         assert!(config.service_desk.included_organizations.is_empty());
+        assert!(!config.service_desk.include_unlisted_reporters);
+        assert!(config.service_desk.ignored_requests.is_empty());
+        assert!(!config.llm.enabled);
+        assert_eq!(config.llm.model, "default:latest");
+        assert_eq!(config.llm.timeout_seconds, 20);
+        assert_eq!(config.llm.max_comments, 20);
+        assert_eq!(config.llm.max_body_chars, 4_000);
+        assert!(config.llm.force_substantive_requests.is_empty());
         assert!(
             config
                 .service_desk
@@ -422,6 +534,80 @@ mod tests {
     }
 
     #[test]
+    fn ignored_requests_require_key_reason_and_valid_date() {
+        let config: Config = toml::from_str(
+            r#"
+                [service_desk]
+                ignored_requests = [
+                    { key = "SD-206", reason = "external reporter", date = "2026-12-17" },
+                ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.service_desk.ignored_requests.len(), 1);
+        assert!(config.service_desk.is_ignored("sd-206"));
+        assert!(config.service_desk.is_ignored(" SD-206 "));
+        assert!(!config.service_desk.is_ignored("SD-1"));
+        assert_eq!(
+            config.service_desk.ignored_requests[0].date,
+            NaiveDate::from_ymd_opt(2026, 12, 17).unwrap()
+        );
+
+        for entry in [
+            r#"{ key = "SD-1", reason = "x", date = "2026-13-01" }"#,
+            r#"{ key = "", reason = "x", date = "2026-12-17" }"#,
+            r#"{ key = "SD-1", reason = " ", date = "2026-12-17" }"#,
+            r#"{ key = "SD-1", reason = "x" }"#,
+        ] {
+            let result: Result<Config, _> =
+                toml::from_str(&format!("[service_desk]\nignored_requests = [{entry}]\n"));
+            assert!(result.is_err(), "expected {entry} to be rejected");
+        }
+    }
+
+    #[test]
+    fn llm_config_defaults_and_overrides_parse() {
+        let config: Config = toml::from_str(
+            r#"
+                [llm]
+                enabled = true
+                base_url = "http://llm.example:11434/"
+                timeout_seconds = 7
+                max_comments = 5
+                max_body_chars = 1200
+                force_substantive_requests = ["SD-241"]
+            "#,
+        )
+        .unwrap();
+        assert!(config.llm.enabled);
+        assert_eq!(config.llm.model, "default:latest");
+        assert_eq!(config.llm.max_comments, 5);
+        assert_eq!(
+            config.llm.resolve_base_url().unwrap().as_deref(),
+            Some("http://llm.example:11434")
+        );
+        assert!(config.llm.force_substantive("sd-241"));
+        assert!(!config.llm.force_substantive("SD-1"));
+    }
+
+    #[test]
+    fn llm_base_url_can_come_from_secret_file() {
+        let dir = tempdir().unwrap();
+        let url_file = dir.path().join("ollama_url");
+        fs::write(&url_file, "http://llm.example:11434/\n").unwrap();
+        let mut config = Config::default();
+        config.llm.base_url_file = Some(url_file);
+        assert_eq!(
+            config.llm.resolve_base_url().unwrap().as_deref(),
+            Some("http://llm.example:11434")
+        );
+        config.llm.base_url_file = Some(dir.path().join("missing"));
+        assert!(config.llm.resolve_base_url().is_err());
+        config.llm.base_url_file = None;
+        assert_eq!(config.llm.resolve_base_url().unwrap(), None);
+    }
+
+    #[test]
     fn unknown_field_is_rejected() {
         let result: Result<Config, _> = toml::from_str(
             r#"
@@ -482,5 +668,7 @@ mod tests {
             vec![QuietPeriod::parse("12-18..01-07").unwrap()]
         );
         assert_eq!(example.escalation.chat_nudge_offset_days, 10);
+        assert!(!example.llm.enabled);
+        assert_eq!(example.llm.model, "default:latest");
     }
 }

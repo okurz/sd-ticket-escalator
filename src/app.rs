@@ -6,8 +6,9 @@ use chrono::Utc;
 use crate::cli::{Cli, Command};
 use crate::config::Config;
 use crate::digest::render_digest;
+use crate::llm::{LlmClient, build_llm_client};
 use crate::notifier::{Notifier, build_notifier};
-use crate::planner::{EscalationAction, execute_action, plan_requests};
+use crate::planner::{EscalationAction, execute_action, plan_requests_with_llm};
 use crate::sd::{HttpServiceDeskClient, ServiceDeskApi, UreqTransport};
 use crate::state::{ReminderEvent, State};
 use crate::tracking::render_process_update;
@@ -16,7 +17,8 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
     let state_path = config.runtime.state_path()?;
     if cli.command == Command::ProcessUpdate {
         let state = State::load(&state_path)?;
-        let output = render_process_update(&state.pending_process_events())
+        let events = pending_process_events(&state, &config);
+        let output = render_process_update(&events)
             .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
         print!("{output}");
         return Ok(());
@@ -72,12 +74,37 @@ pub fn execute_with_api(
     state: &mut State,
     now_ms: i64,
 ) -> Result<String> {
+    let llm = build_llm_client(&config.llm);
+    execute_with_api_with_llm(
+        api,
+        notifier,
+        command,
+        dry_run,
+        config,
+        state,
+        now_ms,
+        llm.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_api_with_llm(
+    api: &dyn ServiceDeskApi,
+    notifier: Option<&dyn Notifier>,
+    command: Command,
+    dry_run: bool,
+    config: &Config,
+    state: &mut State,
+    now_ms: i64,
+    llm: Option<&dyn LlmClient>,
+) -> Result<String> {
     if command == Command::ProcessUpdate {
-        let output = render_process_update(&state.pending_process_events())
+        let events = pending_process_events(state, config);
+        let output = render_process_update(&events)
             .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
         return Ok(output);
     }
-    let assessments = plan_requests(api, config, state, now_ms)?;
+    let assessments = plan_requests_with_llm(api, config, state, now_ms, llm)?;
     match command {
         Command::Audit => Ok(assessments
             .iter()
@@ -139,6 +166,14 @@ pub fn execute_with_api(
         Command::Digest => Ok(render_digest(&assessments)),
         Command::ProcessUpdate => unreachable!("handled before planning"),
     }
+}
+
+fn pending_process_events<'a>(state: &'a State, config: &Config) -> Vec<&'a ReminderEvent> {
+    state
+        .pending_process_events()
+        .into_iter()
+        .filter(|event| !config.service_desk.is_ignored(&event.request_key))
+        .collect()
 }
 
 #[cfg(test)]
@@ -369,6 +404,101 @@ mod tests {
         assert!(output.contains("Total: 1"));
         assert!(
             output.contains("[SD-1|https://sd.example.com/servicedesk/customer/portal/1/SD-1]")
+        );
+    }
+
+    #[test]
+    fn process_update_excludes_ignored_requests() {
+        let api = MockApi {
+            requests: vec![],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut state = State::default();
+        for key in ["SD-1", "SD-2"] {
+            state.record_reminder_event(crate::state::ReminderEvent {
+                timestamp_ms: 1_797_505_017_000,
+                request_key: key.to_owned(),
+                url: format!("https://sd.example.com/servicedesk/customer/portal/1/{key}"),
+                classification: "never answered".to_owned(),
+                age_days: 5,
+                threshold_days: 3,
+                impact: Some("Medium".to_owned()),
+                urgency: Some("High".to_owned()),
+                teams: vec!["Email".to_owned()],
+                requester: "requester@example.com".to_owned(),
+            });
+        }
+        let mut config = config();
+        config
+            .service_desk
+            .ignored_requests
+            .push(crate::config::IgnoredRequest {
+                key: "SD-1".to_owned(),
+                reason: "outside team".to_owned(),
+                date: chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+            });
+        let output = execute_with_api(
+            &api,
+            None,
+            Command::ProcessUpdate,
+            true,
+            &config,
+            &mut state,
+            10_000_000_000,
+        )
+        .unwrap();
+        assert!(output.contains("Total: 1"));
+        assert!(output.contains("[SD-2|"));
+        assert!(!output.contains("[SD-1|"));
+    }
+
+    #[test]
+    fn llm_suppressed_request_skips_actions_and_records_decision() {
+        struct MockLlm;
+
+        impl LlmClient for MockLlm {
+            fn triage(
+                &self,
+                _input: &crate::llm::TriageInput,
+            ) -> Result<crate::llm::TriageVerdict> {
+                Ok(crate::llm::TriageVerdict {
+                    decision: crate::llm::LlmVerdict::ParkedNoReplyNeeded,
+                    reason: "External vendor".to_owned(),
+                    confidence_percent: 92,
+                })
+            }
+        }
+
+        let api = MockApi {
+            requests: vec![request("SD-1", 0)],
+            comments: HashMap::new(),
+            added_comments: RefCell::new(Vec::new()),
+        };
+        let mut config = config();
+        config.llm.enabled = true;
+        let mut state = State::default();
+        let output = execute_with_api_with_llm(
+            &api,
+            None,
+            Command::Audit,
+            true,
+            &config,
+            &mut state,
+            10_000_000_000,
+            Some(&MockLlm),
+        )
+        .unwrap();
+        assert!(output.contains("llm=parked_no_reply_needed"));
+        assert!(output.contains("llm_suppressed=true"));
+        assert!(output.contains("next=none"));
+        assert_eq!(
+            state.requests["SD-1"]
+                .llm_decision
+                .as_ref()
+                .unwrap()
+                .confidence_percent,
+            92
         );
     }
 

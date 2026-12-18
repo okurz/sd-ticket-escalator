@@ -45,6 +45,57 @@ repository.
 - Low-impact requests skip the linked ticket unless `skip_low_impact` is
   disabled.
 
+## Scope filtering and manual suppression
+
+`[service_desk] included_reporters` matches reporter values normalized with
+trimmed case-insensitive comparison against email address, API name, display
+name, and email local-part. An empty list keeps the historic all-requesters
+behavior; `include_unlisted_reporters = true` explicitly disables filtering
+when a list is configured. Keep the concrete roster in the untracked local
+config, not the repository.
+
+Organization membership is not enforced; use the reporter allowlist instead.
+
+`[service_desk] ignored_requests` entries require `key`, `reason`, and an
+ISO-8601 `date` (`YYYY-MM-DD`). Ignored requests are omitted from audit,
+digest, process problem instances (`process-update` too), reminders, linked
+tickets, and chat nudges.
+
+## Optional LLM triage
+
+`[llm]` is opt-in and defaults to `enabled = false`. Example local override:
+
+```toml
+[llm]
+enabled = true
+# Either configure base_url directly or keep the URL in an untracked file:
+# base_url = "http://ollama.example:11434"
+base_url_file = "~/.secrets/llm_url"
+model = "default:latest"
+timeout_seconds = 20
+max_comments = 20
+max_body_chars = 4000
+force_substantive_requests = []
+```
+
+The client POSTs to `<base_url>/api/chat` with `model`, `stream = false`,
+`format = "json"`, and the system/user messages. Data sent to the LLM is only
+the public ticket summary, description, impact/urgency/team labels, and public
+comment text (bounded by `max_comments` and `max_body_chars`); internal
+comments, escalation markers, requester email addresses, and tokens are never
+included.
+
+The prompt asks conservatively for `substantive_reply_needed` or
+`parked_no_reply_needed` with a reason and confidence. Only
+`parked_no_reply_needed` at >= 80% confidence suppresses escalation actions.
+Decisions are cached in the state file per request key + last public comment
+id/checksum, recorded in audit output and the digest LLM triage decisions
+section, and can be overridden with
+`force_substantive_requests = ["SD-..."]` or by disabling `[llm]`. A missing or
+unreadable URL file, timeout, HTTP error, malformed response, or low confidence
+fails open to deterministic classification and never blocks escalation.
+`audit` and `digest` stay read-only; only live `run` persists the state cache.
+
 ## Notifications
 
 `[notifications] backend` selects one of:
