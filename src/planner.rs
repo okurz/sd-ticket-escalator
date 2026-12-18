@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
@@ -11,6 +11,7 @@ use crate::notifier::{Notifier, resolve_target};
 use crate::sd::{
     Comment, CreateRequestPayload, Request, RequestTypeField, ServiceDeskApi, ticket_url,
 };
+use crate::snooze::{active_snooze_until, automated_footer};
 use crate::state::State;
 
 pub const REMINDER_MARKER: &str = "[sd-ticket-escalator:reminder]";
@@ -70,6 +71,7 @@ pub struct RequestAssessment {
     pub reminder_sent: bool,
     pub linked_ticket_key: Option<String>,
     pub chat_nudge_sent: bool,
+    pub snoozed_until: Option<NaiveDate>,
 }
 
 impl RequestAssessment {
@@ -84,15 +86,20 @@ impl RequestAssessment {
         } else {
             self.teams.join(",")
         };
+        let snooze = self
+            .snoozed_until
+            .map(|date| format!("; snoozed_until={date}"))
+            .unwrap_or_default();
         format!(
-            "{}: state={}; age_days={}; threshold_days={}; next={}; requester={}; teams={}",
+            "{}: state={}; age_days={}; threshold_days={}; next={}; requester={}; teams={}{}",
             self.url,
             self.classification.label(),
             self.age_days,
             self.threshold_days,
             action,
             self.requester,
-            teams
+            teams,
+            snooze
         )
     }
 }
@@ -158,10 +165,10 @@ pub fn assess_request(
         &service_desk_id,
         &request.key,
     );
-    let quiet = config
-        .escalation
-        .is_quiet_date(local_date(now_ms, &config.runtime.timezone)?);
-    let next_action = if quiet {
+    let today = local_date(now_ms, &config.runtime.timezone)?;
+    let snoozed_until = active_snooze_until(comments, &config.service_desk.acting_account, today);
+    let quiet = config.escalation.is_quiet_date(today);
+    let next_action = if quiet || snoozed_until.is_some() {
         None
     } else if classification_result.classification.needs_escalation() {
         if let Some(reminder_ms) = reminder_sent_ms {
@@ -210,6 +217,7 @@ pub fn assess_request(
         reminder_sent: reminder_sent_ms.is_some(),
         linked_ticket_key,
         chat_nudge_sent,
+        snoozed_until,
     })
 }
 
@@ -495,12 +503,13 @@ pub fn reminder_comment_body(
 ) -> String {
     let addressee = reminder_addressee(config, request);
     format!(
-        "{addressee}Automated reminder from sd-ticket-escalator: {} has had no substantive public reply from the Service Desk for {} days (threshold {} business days; state: {}). Please provide a concrete update on next steps, or confirm the request is waiting on the requester. If this request belongs to another team, please assign it to the responsible team.\n{}",
+        "{addressee}Automated reminder from sd-ticket-escalator: {} has had no substantive public reply from the Service Desk for {} days (threshold {} business days; state: {}). Please provide a concrete update on next steps, or confirm the request is waiting on the requester. If this request belongs to another team, please assign it to the responsible team.\n{}\n\n{}",
         url,
         age_days,
         threshold_days,
         classification.label(),
-        REMINDER_MARKER
+        REMINDER_MARKER,
+        automated_footer()
     )
 }
 
@@ -582,7 +591,8 @@ pub fn linked_ticket_comment_body(
     threshold_days: u32,
 ) -> String {
     format!(
-        "{addressee}Linked higher-priority reminder ticket {new_key} created for {original_key} after {age_days} days without substantive public reply (threshold {threshold_days} business days).\n{LINKED_TICKET_MARKER} {new_key}"
+        "{addressee}Linked higher-priority reminder ticket {new_key} created for {original_key} after {age_days} days without substantive public reply (threshold {threshold_days} business days).\n{LINKED_TICKET_MARKER} {new_key}\n\n{}",
+        automated_footer()
     )
 }
 
@@ -1346,6 +1356,337 @@ mod tests {
     }
 
     #[test]
+    fn future_snooze_suppresses_escalation_until_date_and_stays_visible_in_audit() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let directive_ms = ms("2027-01-09T12:00:00+0000");
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![comment(
+                "1",
+                "requester@example.com",
+                directive_ms,
+                "Don't remind before 2027-01-20",
+            )],
+        );
+        let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let until = chrono::NaiveDate::from_ymd_opt(2027, 1, 20).unwrap();
+        for now in [
+            ms("2027-01-10T12:00:00+0000"),
+            ms("2027-01-19T12:00:00+0000"),
+        ] {
+            let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
+            let assessment = &assessments[0];
+            assert!(assessment.classification.needs_escalation());
+            assert!(assessment.next_action.is_none());
+            assert_eq!(assessment.snoozed_until, Some(until));
+            assert!(assessment.summary_line().contains("state="));
+            assert!(
+                assessment
+                    .summary_line()
+                    .contains("snoozed_until=2027-01-20")
+            );
+        }
+        let assessments = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-20T12:00:00+0000"),
+        )
+        .unwrap();
+        assert!(matches!(
+            assessments[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
+        assert_eq!(assessments[0].snoozed_until, None);
+    }
+
+    #[test]
+    fn expired_snooze_allows_actions_again() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![comment(
+                "1",
+                "requester@example.com",
+                ms("2027-01-05T12:00:00+0000"),
+                "don't remind before 2027-01-08",
+            )],
+        );
+        let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let assessments = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-10T12:00:00+0000"),
+        )
+        .unwrap();
+        assert_eq!(assessments[0].snoozed_until, None);
+        assert!(matches!(
+            assessments[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
+    }
+
+    #[test]
+    fn latest_valid_snooze_wins_over_older_directives() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let now = ms("2027-01-10T12:00:00+0000");
+
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![
+                comment(
+                    "1",
+                    "requester@example.com",
+                    ms("2027-01-03T12:00:00+0000"),
+                    "don't remind before 2027-01-25",
+                ),
+                comment(
+                    "2",
+                    "requester@example.com",
+                    ms("2027-01-04T12:00:00+0000"),
+                    "don't remind before 2027-01-08",
+                ),
+            ],
+        );
+        let api_with_latest_expired =
+            MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let assessments =
+            plan_requests(&api_with_latest_expired, &config, &State::default(), now).unwrap();
+        assert!(matches!(
+            assessments[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
+
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![
+                comment(
+                    "1",
+                    "requester@example.com",
+                    ms("2027-01-03T12:00:00+0000"),
+                    "don't remind before 2027-01-08",
+                ),
+                comment(
+                    "2",
+                    "requester@example.com",
+                    ms("2027-01-04T12:00:00+0000"),
+                    "don't remind before 2027-01-25",
+                ),
+            ],
+        );
+        let api_with_latest_future =
+            MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let assessments =
+            plan_requests(&api_with_latest_future, &config, &State::default(), now).unwrap();
+        assert!(assessments[0].next_action.is_none());
+    }
+
+    #[test]
+    fn snooze_suppresses_linked_ticket_after_reminder_marker() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let reminder_ms = ms("2027-01-02T12:00:00+0000");
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![
+                comment("1", "bot@example.com", reminder_ms, REMINDER_MARKER),
+                comment(
+                    "2",
+                    "requester@example.com",
+                    ms("2027-01-12T12:00:00+0000"),
+                    "don't remind before 2027-01-25",
+                ),
+            ],
+        );
+        let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments)
+            .with_fields("18", metadata());
+        let assessments = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-15T12:00:00+0000"),
+        )
+        .unwrap();
+        assert!(assessments[0].reminder_sent);
+        assert!(assessments[0].next_action.is_none());
+        assert_eq!(
+            assessments[0].snoozed_until,
+            chrono::NaiveDate::from_ymd_opt(2027, 1, 25)
+        );
+        let after = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-26T12:00:00+0000"),
+        )
+        .unwrap();
+        assert!(matches!(
+            after[0].next_action,
+            Some(EscalationAction::LinkedTicket { .. })
+        ));
+    }
+
+    #[test]
+    fn snooze_suppresses_chat_nudge_after_linked_ticket_marker() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![
+                comment(
+                    "1",
+                    "bot@example.com",
+                    ms("2027-01-02T12:00:00+0000"),
+                    REMINDER_MARKER,
+                ),
+                comment(
+                    "2",
+                    "bot@example.com",
+                    ms("2027-01-10T12:00:00+0000"),
+                    &format!("{LINKED_TICKET_MARKER} SD-77"),
+                ),
+                comment(
+                    "3",
+                    "requester@example.com",
+                    ms("2027-01-12T12:00:00+0000"),
+                    "don't remind before 2027-01-25",
+                ),
+            ],
+        );
+        let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let assessments = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-15T12:00:00+0000"),
+        )
+        .unwrap();
+        assert_eq!(assessments[0].linked_ticket_key.as_deref(), Some("SD-77"));
+        assert!(assessments[0].next_action.is_none());
+        let after = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-26T12:00:00+0000"),
+        )
+        .unwrap();
+        assert!(matches!(
+            after[0].next_action,
+            Some(EscalationAction::ChatNudge { .. })
+        ));
+    }
+
+    #[test]
+    fn bot_and_internal_snooze_comments_are_ignored() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![
+                comment(
+                    "1",
+                    "bot@example.com",
+                    ms("2027-01-09T12:00:00+0000"),
+                    "The Ticket has been assigned to the responsible Team; don't remind before 2027-01-25",
+                ),
+                comment(
+                    "2",
+                    "requester@example.com",
+                    ms("2027-01-09T12:00:00+0000"),
+                    "don't remind before 2027-01-25",
+                ),
+            ],
+        );
+        comments.get_mut("SD-1").unwrap()[1].public = false;
+        let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let assessments = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-10T12:00:00+0000"),
+        )
+        .unwrap();
+        assert_eq!(assessments[0].snoozed_until, None);
+        assert!(matches!(
+            assessments[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
+    }
+
+    #[test]
+    fn snooze_boundary_uses_runtime_timezone() {
+        let mut config = config();
+        config.runtime.timezone = "Europe/Berlin".to_owned();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let mut comments = HashMap::new();
+        comments.insert(
+            "SD-1".to_owned(),
+            vec![comment(
+                "1",
+                "requester@example.com",
+                ms("2027-01-05T12:00:00+0000"),
+                "don't remind before 2027-01-20",
+            )],
+        );
+        let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
+        let before_local_midnight = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-19T22:30:00+0000"),
+        )
+        .unwrap();
+        assert!(before_local_midnight[0].next_action.is_none());
+        let after_local_midnight = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-19T23:30:00+0000"),
+        )
+        .unwrap();
+        assert!(matches!(
+            after_local_midnight[0].next_action,
+            Some(EscalationAction::Reminder { .. })
+        ));
+    }
+
+    #[test]
+    fn automated_comments_include_project_link_and_snooze_instruction() {
+        let config = config();
+        let created = ms("2027-01-01T12:00:00+0000");
+        let api = MockApi::new(
+            vec![request("SD-1", created, "Medium", "Medium")],
+            HashMap::new(),
+        );
+        let assessments = plan_requests(
+            &api,
+            &config,
+            &State::default(),
+            ms("2027-01-10T12:00:00+0000"),
+        )
+        .unwrap();
+        let Some(EscalationAction::Reminder { body, .. }) = &assessments[0].next_action else {
+            panic!("expected reminder");
+        };
+        assert!(body.contains(crate::snooze::PROJECT_LINK));
+        assert!(body.contains(crate::snooze::SNOOZE_INSTRUCTION));
+        let linked_comment = linked_ticket_comment_body("@team ", "SD-1", "SD-9", 10, 3);
+        assert!(linked_comment.contains(crate::snooze::PROJECT_LINK));
+        assert!(linked_comment.contains(crate::snooze::SNOOZE_INSTRUCTION));
+    }
+
+    #[test]
     fn summary_line_formats_assessment() {
         let assessment = RequestAssessment {
             request_key: "SD-1".to_owned(),
@@ -1361,6 +1702,7 @@ mod tests {
             reminder_sent: false,
             linked_ticket_key: None,
             chat_nudge_sent: false,
+            snoozed_until: None,
         };
         let line = assessment.summary_line();
         assert!(line.contains("SD-1"));

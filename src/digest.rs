@@ -130,6 +130,7 @@ mod tests {
             reminder_sent: false,
             linked_ticket_key: None,
             chat_nudge_sent: false,
+            snoozed_until: None,
         }
     }
 

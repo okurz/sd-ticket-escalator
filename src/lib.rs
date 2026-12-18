@@ -6,5 +6,6 @@ pub mod digest;
 pub mod notifier;
 pub mod planner;
 pub mod sd;
+pub mod snooze;
 pub mod state;
 pub mod tracking;
