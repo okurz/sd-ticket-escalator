@@ -158,7 +158,6 @@ pub fn plan_requests_with_llm(
     Ok(assessments)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn assess_request(
     api: &dyn ServiceDeskApi,
     config: &Config,
@@ -712,9 +711,6 @@ fn reporter_matches_entry(reporter: &ApiUser, candidate: &str) -> bool {
         .any(|field| normalize_reporter_value(field) == candidate)
     {
         return true;
-    }
-    if candidate.contains('@') {
-        return false;
     }
     reporter
         .email_address
@@ -1888,6 +1884,10 @@ mod tests {
         assert_eq!(assessments.len(), 2);
 
         config.service_desk.include_unlisted_reporters = false;
+        config.service_desk.included_reporters = vec!["requester@other.example".to_owned()];
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
+        assert!(assessments.is_empty());
+
         config.service_desk.included_reporters = vec!["nobody@example.com".to_owned()];
         let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert!(assessments.is_empty());

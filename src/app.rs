@@ -78,8 +78,7 @@ pub fn execute_with_api(
     execute_with_api_with_llm(
         api,
         notifier,
-        command,
-        dry_run,
+        ExecutionMode { command, dry_run },
         config,
         state,
         now_ms,
@@ -87,17 +86,22 @@ pub fn execute_with_api(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct ExecutionMode {
+    command: Command,
+    dry_run: bool,
+}
+
 fn execute_with_api_with_llm(
     api: &dyn ServiceDeskApi,
     notifier: Option<&dyn Notifier>,
-    command: Command,
-    dry_run: bool,
+    mode: ExecutionMode,
     config: &Config,
     state: &mut State,
     now_ms: i64,
     llm: Option<&dyn LlmClient>,
 ) -> Result<String> {
+    let ExecutionMode { command, dry_run } = mode;
     if command == Command::ProcessUpdate {
         let events = pending_process_events(state, config);
         let output = render_process_update(&events)
@@ -494,8 +498,10 @@ mod tests {
         let output = execute_with_api_with_llm(
             &api,
             None,
-            Command::Audit,
-            true,
+            ExecutionMode {
+                command: Command::Audit,
+                dry_run: true,
+            },
             &config,
             &mut state,
             10_000_000_000,
@@ -511,8 +517,10 @@ mod tests {
         let output = execute_with_api_with_llm(
             &api,
             Some(&MockNotifier),
-            Command::Run,
-            false,
+            ExecutionMode {
+                command: Command::Run,
+                dry_run: false,
+            },
             &config,
             &mut state,
             10_000_000_000,
@@ -533,8 +541,10 @@ mod tests {
         let output = execute_with_api_with_llm(
             &api,
             Some(&MockNotifier),
-            Command::Run,
-            false,
+            ExecutionMode {
+                command: Command::Run,
+                dry_run: false,
+            },
             &config,
             &mut state,
             10_000_000_000,
