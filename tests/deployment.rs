@@ -122,3 +122,29 @@ fn example_and_kubernetes_configs_parse_and_validate() {
     assert_eq!(kube.service_desk.service_desk_id, 1);
     assert_eq!(kube.runtime.retention_days, 90);
 }
+
+#[test]
+fn contributor_files_and_ci_makefile_gate_exist() {
+    for path in [
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/ISSUE_TEMPLATE/bug_report.md",
+        ".github/ISSUE_TEMPLATE/feature_request.md",
+    ] {
+        assert!(!asset(path).trim().is_empty(), "missing {path}");
+    }
+    let workflow = asset(".github/workflows/ci.yml");
+    for target in [
+        "make check-fmt",
+        "make check-clippy",
+        "make check-lock",
+        "make check-doc",
+        "make test-unit",
+        "make check-msrv",
+        "make check-static",
+        "make coverage",
+    ] {
+        assert!(workflow.contains(target), "CI missing {target}");
+    }
+}

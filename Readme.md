@@ -96,7 +96,8 @@ for validation, failure handling, backup/restore, and troubleshooting.
 ## Security
 
 See [SECURITY.md](SECURITY.md) for private vulnerability reporting and secret
-handling. Tokens, LLM URL files, and config files must not be world-readable;
+handling. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and PR
+expectations. Tokens, LLM URL files, and config files must not be world-readable;
 state files are written with mode `0600`.
 
 ## Development
