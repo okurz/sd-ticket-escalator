@@ -18,12 +18,12 @@ merge_protections:
     success_conditions:
       - and: &common
           - -label ~= ^acceptance-tests-needed|not-ready
-          # Ignore Mergify's own checks, bare or app-qualified; every other check must succeed
+          # Ignore Mergify's own failures and pending checks; every other check must succeed
           - '-check-failure ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
           - '-check-pending ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
-          - '-check-skipped ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
-          - '-check-neutral ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
-          - '-check-stale ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - "#check-skipped = 0"
+          - "#check-neutral = 0"
+          - "#check-stale = 0"
           - 'check-success ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
           - linear-history
       - "#approved-reviews-by >= 1"
