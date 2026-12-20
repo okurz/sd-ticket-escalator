@@ -1,12 +1,16 @@
+pub mod actions;
 pub mod app;
+pub mod calendar;
 pub mod classify;
 pub mod cli;
 pub mod config;
 pub mod digest;
 pub mod llm;
+pub mod messages;
 pub mod notifier;
 pub mod planner;
 pub mod sd;
+pub mod sd_fields;
 pub mod security;
 pub mod snooze;
 pub mod state;

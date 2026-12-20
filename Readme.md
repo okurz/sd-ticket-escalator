@@ -9,8 +9,12 @@ request history:
 
 1. Reminder comment at N days (N configured and scaled by impact/urgency).
 2. Linked higher-priority reminder ticket at N+5 days.
-3. Chat nudge at N+10 days.
+3. Optional chat/email notification nudge at N+10 days (requires configured
+   backend and live approval; not an escalation substitute).
 4. Weekly digest grouped by requester and team.
+
+Formal High/High escalation follow-up stages are proposed but not implemented.
+Live writes stay disabled by default and require explicit approval.
 
 ## Usage
 
@@ -81,6 +85,11 @@ triage.
 Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer
 examples are in `doc/deployment.md` and `contrib/systemd/`.
+
+## Architecture
+
+See [doc/architecture.md](doc/architecture.md) for module responsibilities,
+data flow, and safety invariants.
 
 ## Security
 

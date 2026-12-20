@@ -40,6 +40,7 @@ Low = 5
 # fallback_addressee = "Service Desk team"
 
 [escalation.linked_ticket]
+# request_type_id = "18"
 skip_low_impact = true
 
 [escalation.linked_ticket.impact_upgrade]
