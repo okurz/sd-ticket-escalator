@@ -98,3 +98,17 @@ fn missing_token_fails_before_network() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("reading token file"));
 }
+
+#[test]
+fn config_path_can_come_from_environment() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    write_private(&config_path, "[service_desk]\nunknown_field = true\n");
+    let output = binary()
+        .arg("audit")
+        .env("SD_TICKET_ESCALATOR_CONFIG", &config_path)
+        .output()
+        .expect("binary should run");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field"));
+}

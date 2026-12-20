@@ -301,10 +301,10 @@ fn execute_with_api_with_llm_result(
                     .iter()
                     .map(|assessment| assessment.request_key.clone())
                     .collect();
-                if state.prune(config.runtime.retention_days, now_ms, &active_keys) {
-                    if let Err(error) = persist(state) {
-                        failures.push(format!("saving pruned state failed: {error:#}"));
-                    }
+                if state.prune(config.runtime.retention_days, now_ms, &active_keys)
+                    && let Err(error) = persist(state)
+                {
+                    failures.push(format!("saving pruned state failed: {error:#}"));
                 }
             }
             Ok(RunResult { output, failures })

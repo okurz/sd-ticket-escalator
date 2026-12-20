@@ -92,9 +92,15 @@ state files are written with mode `0600`.
 
 Run `make help` for available targets.
 
+MSRV is Rust 1.88 (edition 2024 with let-chains).
+
 ```sh
-make test        # tests and style checks
-make checkstyle  # formatting, Clippy, lockfile check
+make test        # tests, style, security, YAML/Actions/manifest checks
+make checkstyle  # formatting, Clippy, lockfile, rustdoc checks
+make coverage    # tests with 90% line coverage gate (cargo-llvm-cov)
 make tidy        # format and apply Clippy fixes
 make setup-hooks # install pre-commit hooks
 ```
+
+Static checks need `yamllint`, `actionlint`, `kubeconform`, and security checks
+need `cargo-deny`; CI installs pinned versions.
