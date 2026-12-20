@@ -193,24 +193,11 @@ events and pending tickets are kept), and never sent to an external endpoint.
 Ticket text sent to the optional LLM endpoint is bounded and documented under
 "Optional LLM triage"; do not enable it against an untrusted endpoint.
 
-## Troubleshooting
+## Troubleshooting and recovery
 
-- `reading token file` or `reading config`: check path exists and use mode
-  `0600` (or group-readable `0440` for Kubernetes projected mounts); reject
-  world-readable/group-writable files.
-- HTTP 401: token is missing/expired; refresh the token file or Kubernetes
-  Secret and re-run a dry-run.
-- HTTP 403/scope issues: verify account visibility and
-  `included_reporters`/`included_organizations` settings.
-- HTTP 429 or timeouts: reduce concurrent runs and check endpoint health; LLM
-  outages fail open to deterministic classification with a stderr warning.
-- Missing notification target: configure `notifications.team_channels` for the
-  team or `default`; live chat/email sends still require explicit approval.
-- Corrupt or old state: verify permissions (`chmod 600 state.json`), schema
-  version, and restore from backup/PVC snapshot if needed; pending
-  linked-ticket manual recovery messages name the affected request key.
-- To stop writes immediately, set `[escalation] live = false` or suspend both
-  Kubernetes CronJobs/timers and verify with a dry-run `run`.
+See [operations.md](operations.md) for offline validation (`check`), run
+output/failure semantics, failed-job alerting guidance, state backup/restore,
+and the full troubleshooting matrix.
 
 Deployment manifests in `contrib/kubernetes/` and commands above are generic
 examples; internal namespace, secret source, and deployment state belong in

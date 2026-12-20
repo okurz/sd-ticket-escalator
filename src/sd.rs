@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::retry::{RetryPolicy, RetryableError, retry_read};
 use crate::security::redact_url;
 
 const REQUEST_PAGE_LIMIT: usize = 50;
@@ -202,6 +203,7 @@ impl UreqTransport {
             .timeout_recv_response(Some(Duration::from_secs(15)))
             .timeout_recv_body(Some(Duration::from_secs(15)))
             .max_redirects(0)
+            .http_status_as_error(false)
             .https_only(!allow_insecure_http)
             .build();
         Self {
@@ -215,6 +217,34 @@ impl UreqTransport {
     }
 }
 
+impl UreqTransport {
+    fn status_error(
+        method: &str,
+        redacted: &str,
+        response: &ureq::http::Response<ureq::Body>,
+    ) -> Option<anyhow::Error> {
+        let status = response.status().as_u16();
+        if status < 400 {
+            return None;
+        }
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        let message = format!("{method} {redacted} returned HTTP {status}");
+        if status == 429 || status >= 500 {
+            Some(anyhow::Error::new(RetryableError {
+                retry_after,
+                message,
+            }))
+        } else {
+            Some(anyhow::anyhow!(message))
+        }
+    }
+}
+
 impl Transport for UreqTransport {
     fn get_json(&self, url: &str) -> Result<Value> {
         let redacted = redact_url(url);
@@ -225,6 +255,9 @@ impl Transport for UreqTransport {
             .header("Accept", "application/json")
             .call()
             .with_context(|| format!("GET {redacted}"))?;
+        if let Some(error) = Self::status_error("GET", &redacted, &response) {
+            return Err(error);
+        }
         let bytes = response
             .body_mut()
             .with_config()
@@ -243,6 +276,9 @@ impl Transport for UreqTransport {
             .header("Accept", "application/json")
             .send_json(body)
             .with_context(|| format!("POST {redacted}"))?;
+        if let Some(error) = Self::status_error("POST", &redacted, &response) {
+            return Err(error);
+        }
         let bytes = response
             .body_mut()
             .with_config()
@@ -257,15 +293,37 @@ pub struct HttpServiceDeskClient<T> {
     base_url: String,
     service_desk_id: u64,
     transport: T,
+    retry_policy: RetryPolicy,
 }
 
-impl<T> HttpServiceDeskClient<T> {
+impl<T: Transport> HttpServiceDeskClient<T> {
     pub fn new(base_url: impl Into<String>, service_desk_id: u64, transport: T) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             service_desk_id,
             transport,
+            retry_policy: RetryPolicy::default(),
         }
+    }
+
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    fn get_with_retry(&self, url: &str) -> Result<Value> {
+        retry_read(
+            &self.retry_policy,
+            || self.transport.get_json(url),
+            |delay| {
+                eprintln!(
+                    "warning: retrying GET {} after {}ms",
+                    redact_url(url),
+                    delay.as_millis()
+                );
+                std::thread::sleep(delay);
+            },
+        )
     }
 
     fn request_url(&self, request_key: &str, suffix: &str) -> Result<String> {
@@ -311,8 +369,7 @@ impl<T: Transport> ServiceDeskApi for HttpServiceDeskClient<T> {
             );
             let redacted = redact_url(&url);
             let page: Page<Request> = serde_json::from_value(
-                self.transport
-                    .get_json(&url)
+                self.get_with_retry(&url)
                     .with_context(|| format!("listing requests at {redacted}"))?,
             )
             .context("parsing request page")?;
@@ -336,8 +393,7 @@ impl<T: Transport> ServiceDeskApi for HttpServiceDeskClient<T> {
             );
             let redacted = redact_url(&url);
             let page: Page<Comment> = serde_json::from_value(
-                self.transport
-                    .get_json(&url)
+                self.get_with_retry(&url)
                     .with_context(|| format!("listing comments at {redacted}"))?,
             )
             .context("parsing comment page")?;
@@ -364,8 +420,7 @@ impl<T: Transport> ServiceDeskApi for HttpServiceDeskClient<T> {
         );
         let redacted = redact_url(&url);
         let response: RequestTypeFieldsResponse = serde_json::from_value(
-            self.transport
-                .get_json(&url)
+            self.get_with_retry(&url)
                 .with_context(|| format!("fetching request type fields at {redacted}"))?,
         )
         .context("parsing request type fields")?;
@@ -644,5 +699,61 @@ mod tests {
                 .0
                 .ends_with("/requesttype/18%2Fx/field")
         );
+    }
+
+    struct RetryTransport {
+        calls: std::cell::Cell<usize>,
+        failures: usize,
+        retryable: bool,
+    }
+
+    impl Transport for RetryTransport {
+        fn get_json(&self, _url: &str) -> Result<Value> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() <= self.failures {
+                if self.retryable {
+                    Err(anyhow::Error::new(RetryableError {
+                        retry_after: Some(Duration::ZERO),
+                        message: "HTTP 429".to_owned(),
+                    }))
+                } else {
+                    anyhow::bail!("HTTP 404")
+                }
+            } else {
+                Ok(json!({"values": [], "isLastPage": true}))
+            }
+        }
+
+        fn post_json(&self, _url: &str, _body: &Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn service_desk_retries_retryable_reads_and_stops_on_non_retryable() {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let retry = RetryTransport {
+            calls: std::cell::Cell::new(0),
+            failures: 2,
+            retryable: true,
+        };
+        let client = HttpServiceDeskClient::new("https://sd.example", 1, retry)
+            .with_retry_policy(policy.clone());
+        assert!(client.list_requests().is_ok());
+        assert_eq!(client.transport.calls.get(), 3);
+
+        let permanent = RetryTransport {
+            calls: std::cell::Cell::new(0),
+            failures: 1,
+            retryable: false,
+        };
+        let client = HttpServiceDeskClient::new("https://sd.example", 1, permanent)
+            .with_retry_policy(policy);
+        assert!(client.list_requests().is_err());
+        assert_eq!(client.transport.calls.get(), 1);
     }
 }

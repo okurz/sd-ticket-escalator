@@ -23,6 +23,7 @@ sd-ticket-escalator audit          # read-only classification and planned action
 sd-ticket-escalator run            # dry-run by default; --live or config live=true writes
 sd-ticket-escalator digest         # Markdown weekly digest with process problem instances
 sd-ticket-escalator process-update # proposed consolidated tracking comment from local history
+sd-ticket-escalator check          # offline config, secret-file, notifier, state validation
 ```
 
 Global flags: `--config PATH`, `--live`, `--dry-run` (overrides config live
@@ -89,7 +90,8 @@ examples are in `doc/deployment.md` and `contrib/systemd/`.
 ## Architecture
 
 See [doc/architecture.md](doc/architecture.md) for module responsibilities,
-data flow, and safety invariants.
+data flow, and safety invariants, and [doc/operations.md](doc/operations.md)
+for validation, failure handling, backup/restore, and troubleshooting.
 
 ## Security
 
