@@ -3,6 +3,7 @@ pub mod classify;
 pub mod cli;
 pub mod config;
 pub mod digest;
+pub mod llm;
 pub mod notifier;
 pub mod planner;
 pub mod sd;

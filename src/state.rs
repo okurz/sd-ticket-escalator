@@ -5,6 +5,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::llm::LlmDecisionRecord;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct State {
@@ -35,6 +37,7 @@ pub struct RequestStateRecord {
     pub linked_ticket_key: Option<String>,
     pub linked_ticket_sent_at_ms: Option<i64>,
     pub chat_nudge_sent_at_ms: Option<i64>,
+    pub llm_decision: Option<LlmDecisionRecord>,
 }
 
 impl State {
@@ -101,6 +104,13 @@ mod tests {
         let record = state.record_mut("SD-1");
         record.reminder_sent_at_ms = Some(123);
         record.linked_ticket_key = Some("SD-2".to_owned());
+        record.llm_decision = Some(crate::llm::LlmDecisionRecord {
+            fingerprint: "sd-1:id=1".to_owned(),
+            decision: crate::llm::LlmVerdict::ParkedNoReplyNeeded,
+            reason: "vendor".to_owned(),
+            confidence_percent: 90,
+            decided_at_ms: 123,
+        });
         let event = ReminderEvent {
             timestamp_ms: 123,
             request_key: "SD-1".to_owned(),
