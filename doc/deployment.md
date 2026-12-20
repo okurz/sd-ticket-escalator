@@ -170,7 +170,16 @@ The workflow authenticates with the `GHCR_PUSH_TOKEN` repository secret, a PAT
 with `write:packages`; the existing package is not linked to the repository, so
 `GITHUB_TOKEN` cannot push it. Pin the deployed CronJobs to that tag; do not
 deploy `latest`. Ensure the GHCR package is readable by the cluster or add an
-image pull secret.
+image pull secret. The workflow only builds on relevant path changes and uses
+GitHub Actions cache reuse; run `workflow_dispatch` to force a rebuild.
+
+### Image retention
+
+Keep every `sha-*` tag currently pinned by a deployment or recorded rollback
+point. Prune unreferenced older `sha-*` package versions in the GitHub package
+settings (or API) after listing them and confirming none match a deployed
+digest; never prune the currently deployed tag/digest. Document the retained
+deployed tags in private deployment notes rather than this public repository.
 
 ## Kubernetes CronJobs
 

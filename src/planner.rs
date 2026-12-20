@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
@@ -165,6 +166,7 @@ pub fn plan_requests_with_llm(
     now_ms: i64,
     llm: Option<&dyn LlmClient>,
 ) -> Result<Vec<RequestAssessment>> {
+    let api = CachingServiceDeskApi::new(api);
     let mut requests = api.list_requests()?;
     requests.sort_by(|left, right| left.key.cmp(&right.key));
     let mut assessments = Vec::new();
@@ -177,10 +179,58 @@ pub fn plan_requests_with_llm(
         }
         let comments = api.list_comments(&request.key)?;
         assessments.push(assess_request(
-            api, config, state, &request, &comments, now_ms, llm,
+            &api, config, state, &request, &comments, now_ms, llm,
         )?);
     }
     Ok(assessments)
+}
+
+struct CachingServiceDeskApi<'a> {
+    inner: &'a dyn ServiceDeskApi,
+    request_type_fields: RefCell<HashMap<String, Vec<RequestTypeField>>>,
+}
+
+impl<'a> CachingServiceDeskApi<'a> {
+    fn new(inner: &'a dyn ServiceDeskApi) -> Self {
+        Self {
+            inner,
+            request_type_fields: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl ServiceDeskApi for CachingServiceDeskApi<'_> {
+    fn list_requests(&self) -> Result<Vec<Request>> {
+        self.inner.list_requests()
+    }
+
+    fn list_comments(&self, request_key: &str) -> Result<Vec<Comment>> {
+        self.inner.list_comments(request_key)
+    }
+
+    fn get_request_type_fields(&self, request_type_id: &str) -> Result<Vec<RequestTypeField>> {
+        if let Some(fields) = self
+            .request_type_fields
+            .borrow()
+            .get(request_type_id)
+            .cloned()
+        {
+            return Ok(fields);
+        }
+        let fields = self.inner.get_request_type_fields(request_type_id)?;
+        self.request_type_fields
+            .borrow_mut()
+            .insert(request_type_id.to_owned(), fields.clone());
+        Ok(fields)
+    }
+
+    fn add_comment(&self, request_key: &str, body: &str) -> Result<()> {
+        self.inner.add_comment(request_key, body)
+    }
+
+    fn create_request(&self, payload: &CreateRequestPayload) -> Result<crate::sd::CreatedRequest> {
+        self.inner.create_request(payload)
+    }
 }
 
 pub fn assess_request(
@@ -922,6 +972,7 @@ mod tests {
         added_comments: RefCell<Vec<(String, String)>>,
         created: RefCell<Vec<CreateRequestPayload>>,
         fail_comment: std::cell::Cell<bool>,
+        field_fetches: RefCell<Vec<String>>,
     }
 
     impl MockApi {
@@ -933,6 +984,7 @@ mod tests {
                 added_comments: RefCell::new(Vec::new()),
                 created: RefCell::new(Vec::new()),
                 fail_comment: std::cell::Cell::new(false),
+                field_fetches: RefCell::new(Vec::new()),
             }
         }
 
@@ -952,6 +1004,9 @@ mod tests {
         }
 
         fn get_request_type_fields(&self, request_type_id: &str) -> Result<Vec<RequestTypeField>> {
+            self.field_fetches
+                .borrow_mut()
+                .push(request_type_id.to_owned());
             Ok(self
                 .fields
                 .get(request_type_id)
@@ -2434,5 +2489,41 @@ mod tests {
         state.record_mut("SD-1").linked_ticket_pending = true;
         let error = plan_requests(&api, &config, &state, 10_000_000_000).unwrap_err();
         assert!(error.to_string().contains("interrupted before its key"));
+    }
+
+    #[test]
+    fn request_type_metadata_is_fetched_once_per_run() {
+        let mut config = config();
+        config.escalation.fallback_addressee = Some("Service Desk SUSE".to_owned());
+        let created = ms("2026-12-01T12:00:00+0000");
+        let reminder_ms = ms("2026-12-10T12:00:00+0000");
+        let now = ms("2026-12-17T12:00:00+0000");
+        let mut comments = HashMap::new();
+        for key in ["SD-1", "SD-2"] {
+            comments.insert(
+                key.to_owned(),
+                vec![comment(
+                    "1",
+                    "bot@example.com",
+                    reminder_ms,
+                    &format!("Reminder {REMINDER_MARKER}"),
+                )],
+            );
+        }
+        let api = MockApi::new(
+            vec![
+                request("SD-1", created, "Medium", "Medium"),
+                request("SD-2", created, "Medium", "Medium"),
+            ],
+            comments,
+        )
+        .with_fields("18", metadata());
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
+        assert_eq!(assessments.len(), 2);
+        assert!(assessments.iter().all(|assessment| matches!(
+            assessment.next_action,
+            Some(EscalationAction::LinkedTicket { .. })
+        )));
+        assert_eq!(api.field_fetches.borrow().as_slice(), &["18".to_owned()]);
     }
 }
