@@ -147,6 +147,75 @@ compute decisions, while only live `run` saves the cache.
   `password_file` (for example `~/.secrets/smtp_password`), never inline
   passwords.
 
+## Configuration reference
+
+All keys default as shown in `config.example.toml`:
+
+- `[service_desk]`: `base_url` (`https://sd.example.com`), `service_desk_id`
+  (`1`), `token_file` (`~/.config/sd-ticket-escalator/token`),
+  `allow_insecure_http` (`false`), `acting_account` (`bot@example.com`),
+  `included_reporters` (`[]`), `included_organizations` (`[]`),
+  `include_unlisted_reporters` (`false`), `ignored_requests` (`[]`),
+  `exclude_statuses` (`["Canceled", "Closed", "Done", "Resolved"]`).
+- `[escalation]`: `live` (`false`), `threshold_days` (`3`), `business_days`
+  (`true`), `quiet_periods` (`["12-18..01-07"]`), threshold maps by
+  impact/urgency (`High=2`, `Medium=3`, `Low=5`), `team_mentions`,
+  `fallback_addressee`, `linked_ticket_offset_days` (`5`),
+  `chat_nudge_offset_days` (`10`), and `[escalation.linked_ticket]` with
+  optional `request_type_id`, `skip_low_impact` (`true`), and upgrade maps.
+- `[llm]`: `enabled` (`false`), `base_url`/`base_url_file` (one only),
+  `allow_insecure_http` (`false`), `model` (`default:latest`),
+  `timeout_seconds` (`20`), `max_comments` (`20`), `max_body_chars` (`4000`),
+  `force_substantive_requests` (`[]`).
+- `[notifications]`: `backend` (`slack_webhook` or `email`), `team_channels`
+  map with optional `default`, `[notifications.slack]` `webhook_url` and
+  `allow_insecure_http`, `[notifications.email]` `smtp_host` (`localhost`),
+  `smtp_port` (`25`), `from_address`, `username` + `password_file`,
+  `tls_mode` (`starttls`, `tls`, or loopback-only `none`).
+- `[runtime]`: `timezone` (`Europe/Berlin`), `state_file`
+  (`~/.local/state/sd-ticket-escalator/state.json`), `retention_days` (`90`).
+
+Environment: `SD_TICKET_ESCALATOR_CONFIG` or `--config` overrides the config
+path; `XDG_CONFIG_HOME` changes the default config directory; `HOME` expands
+`~` paths. Environment variables are not used for tokens or SMTP passwords.
+
+## Exit status, errors, and privacy
+
+Exit status is `0` only when all requested work succeeds. Any configuration,
+permission, network, persistence, or per-action failure exits non-zero; live
+runs print processed output and `FAILED ...` lines before failing, and stop
+further actions if state persistence fails so recovery is explicit.
+
+State contains request keys, ticket URLs, requester labels, reminder event
+history, linked-ticket progress, and LLM decision reasons/confidence. It is
+written atomically with mode `0600`, pruned by `runtime.retention_days` (pending
+events and pending tickets are kept), and never sent to an external endpoint.
+Ticket text sent to the optional LLM endpoint is bounded and documented under
+"Optional LLM triage"; do not enable it against an untrusted endpoint.
+
+## Troubleshooting
+
+- `reading token file` or `reading config`: check path exists and use mode
+  `0600` (or group-readable `0440` for Kubernetes projected mounts); reject
+  world-readable/group-writable files.
+- HTTP 401: token is missing/expired; refresh the token file or Kubernetes
+  Secret and re-run a dry-run.
+- HTTP 403/scope issues: verify account visibility and
+  `included_reporters`/`included_organizations` settings.
+- HTTP 429 or timeouts: reduce concurrent runs and check endpoint health; LLM
+  outages fail open to deterministic classification with a stderr warning.
+- Missing notification target: configure `notifications.team_channels` for the
+  team or `default`; live chat/email sends still require explicit approval.
+- Corrupt or old state: verify permissions (`chmod 600 state.json`), schema
+  version, and restore from backup/PVC snapshot if needed; pending
+  linked-ticket manual recovery messages name the affected request key.
+- To stop writes immediately, set `[escalation] live = false` or suspend both
+  Kubernetes CronJobs/timers and verify with a dry-run `run`.
+
+Deployment manifests in `contrib/kubernetes/` and commands above are generic
+examples; internal namespace, secret source, and deployment state belong in
+private deployment notes, not this repository.
+
 ## systemd user timers
 
 Example unit files live in `contrib/systemd/`. Adjust `ExecStart` if the binary
@@ -170,7 +239,16 @@ The workflow authenticates with the `GHCR_PUSH_TOKEN` repository secret, a PAT
 with `write:packages`; the existing package is not linked to the repository, so
 `GITHUB_TOKEN` cannot push it. Pin the deployed CronJobs to that tag; do not
 deploy `latest`. Ensure the GHCR package is readable by the cluster or add an
-image pull secret.
+image pull secret. The workflow only builds on relevant path changes and uses
+GitHub Actions cache reuse; run `workflow_dispatch` to force a rebuild.
+
+### Image retention
+
+Keep every `sha-*` tag currently pinned by a deployment or recorded rollback
+point. Prune unreferenced older `sha-*` package versions in the GitHub package
+settings (or API) after listing them and confirming none match a deployed
+digest; never prune the currently deployed tag/digest. Document the retained
+deployed tags in private deployment notes rather than this public repository.
 
 ## Kubernetes CronJobs
 

@@ -16,13 +16,22 @@ pub trait Notifier {
 pub struct SlackWebhookNotifier {
     default_webhook_url: Option<String>,
     allow_insecure_http: bool,
+    agent: ureq::Agent,
 }
 
 impl SlackWebhookNotifier {
     pub fn new(default_webhook_url: Option<String>, allow_insecure_http: bool) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .max_redirects(0)
+            .https_only(!allow_insecure_http)
+            .build()
+            .into();
         Self {
             default_webhook_url,
             allow_insecure_http,
+            agent,
         }
     }
 }
@@ -35,14 +44,8 @@ impl Notifier for SlackWebhookNotifier {
             .context("no Slack webhook URL configured")?;
         let url = validate_http_url(&url, self.allow_insecure_http)
             .with_context(|| format!("invalid Slack webhook URL {}", redact_url(&url)))?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(15)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .max_redirects(0)
-            .https_only(!self.allow_insecure_http)
-            .build()
-            .into();
-        let _response = agent
+        let _response = self
+            .agent
             .post(&url)
             .header("Content-Type", "application/json")
             .send_json(json!({"text": message}))

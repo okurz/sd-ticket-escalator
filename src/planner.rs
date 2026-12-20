@@ -1,88 +1,34 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, anyhow};
-use jiff::Timestamp;
-use jiff::civil::{Date, Weekday};
-use jiff::tz::TimeZone;
+use jiff::civil::Date;
 use serde_json::{Value, json};
 
+use crate::calendar::local_date;
 use crate::classify::{Classification, classify};
-use crate::config::{Config, EscalationConfig, QuietPeriod, ServiceDeskConfig};
+use crate::config::{Config, ServiceDeskConfig};
 use crate::llm::{
     LlmClient, LlmDecisionRecord, LlmVerdict, SUPPRESS_MIN_CONFIDENCE_PERCENT, TriageInput,
 };
-use crate::notifier::{Notifier, resolve_target};
+use crate::messages::fallback_addressee;
+use crate::notifier::resolve_target;
 use crate::sd::{
     ApiUser, Comment, CreateRequestPayload, Request, RequestTypeField, ServiceDeskApi, ticket_url,
 };
-use crate::snooze::{active_snooze_until, automated_footer};
+use crate::sd_fields::{choice_id, convert_field_value, is_low_impact, upgrade_label};
+use crate::snooze::active_snooze_until;
 use crate::state::State;
 
-#[derive(Debug)]
-pub struct PersistError(pub anyhow::Error);
-
-impl std::fmt::Display for PersistError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-impl std::error::Error for PersistError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source()
-    }
-}
-
-pub const REMINDER_MARKER: &str = "[sd-ticket-escalator:reminder]";
-pub const LINKED_TICKET_MARKER: &str = "[sd-ticket-escalator:linked-ticket]";
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum EscalationAction {
-    Reminder {
-        request_key: String,
-        body: String,
-    },
-    LinkedTicket {
-        request_key: String,
-        payload: CreateRequestPayload,
-        age_days: u32,
-        threshold_days: u32,
-        addressee: String,
-    },
-    CompleteLinkedTicket {
-        request_key: String,
-        linked_ticket_key: String,
-        age_days: u32,
-        threshold_days: u32,
-        addressee: String,
-    },
-    ChatNudge {
-        request_key: String,
-        team: String,
-        channel: Option<String>,
-        message: String,
-    },
-}
-
-impl EscalationAction {
-    pub fn stage_label(&self) -> &'static str {
-        match self {
-            Self::Reminder { .. } => "reminder comment",
-            Self::LinkedTicket { .. } => "linked reminder ticket",
-            Self::CompleteLinkedTicket { .. } => "linked reminder ticket comment",
-            Self::ChatNudge { .. } => "chat nudge",
-        }
-    }
-
-    pub fn request_key(&self) -> &str {
-        match self {
-            Self::Reminder { request_key, .. }
-            | Self::LinkedTicket { request_key, .. }
-            | Self::CompleteLinkedTicket { request_key, .. }
-            | Self::ChatNudge { request_key, .. } => request_key,
-        }
-    }
-}
+pub use crate::actions::{
+    EscalationAction, PersistError, execute_action, execute_action_with_persist,
+};
+pub use crate::calendar::elapsed_days;
+pub use crate::messages::{
+    LINKED_TICKET_MARKER, REMINDER_MARKER, linked_ticket_comment_body, linked_ticket_description,
+    reminder_comment_body,
+};
+pub use crate::sd_fields::effective_threshold_days;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestAssessment {
@@ -165,6 +111,7 @@ pub fn plan_requests_with_llm(
     now_ms: i64,
     llm: Option<&dyn LlmClient>,
 ) -> Result<Vec<RequestAssessment>> {
+    let api = CachingServiceDeskApi::new(api);
     let mut requests = api.list_requests()?;
     requests.sort_by(|left, right| left.key.cmp(&right.key));
     let mut assessments = Vec::new();
@@ -177,10 +124,58 @@ pub fn plan_requests_with_llm(
         }
         let comments = api.list_comments(&request.key)?;
         assessments.push(assess_request(
-            api, config, state, &request, &comments, now_ms, llm,
+            &api, config, state, &request, &comments, now_ms, llm,
         )?);
     }
     Ok(assessments)
+}
+
+struct CachingServiceDeskApi<'a> {
+    inner: &'a dyn ServiceDeskApi,
+    request_type_fields: RefCell<HashMap<String, Vec<RequestTypeField>>>,
+}
+
+impl<'a> CachingServiceDeskApi<'a> {
+    fn new(inner: &'a dyn ServiceDeskApi) -> Self {
+        Self {
+            inner,
+            request_type_fields: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl ServiceDeskApi for CachingServiceDeskApi<'_> {
+    fn list_requests(&self) -> Result<Vec<Request>> {
+        self.inner.list_requests()
+    }
+
+    fn list_comments(&self, request_key: &str) -> Result<Vec<Comment>> {
+        self.inner.list_comments(request_key)
+    }
+
+    fn get_request_type_fields(&self, request_type_id: &str) -> Result<Vec<RequestTypeField>> {
+        if let Some(fields) = self
+            .request_type_fields
+            .borrow()
+            .get(request_type_id)
+            .cloned()
+        {
+            return Ok(fields);
+        }
+        let fields = self.inner.get_request_type_fields(request_type_id)?;
+        self.request_type_fields
+            .borrow_mut()
+            .insert(request_type_id.to_owned(), fields.clone());
+        Ok(fields)
+    }
+
+    fn add_comment(&self, request_key: &str, body: &str) -> Result<()> {
+        self.inner.add_comment(request_key, body)
+    }
+
+    fn create_request(&self, payload: &CreateRequestPayload) -> Result<crate::sd::CreatedRequest> {
+        self.inner.create_request(payload)
+    }
 }
 
 pub fn assess_request(
@@ -508,258 +503,6 @@ fn build_chat_nudge_action(
     }
 }
 
-pub fn execute_action(
-    api: &dyn ServiceDeskApi,
-    notifier: &dyn Notifier,
-    state: &mut State,
-    action: &EscalationAction,
-    now_ms: i64,
-) -> Result<()> {
-    let mut noop = |_state: &State| Ok(());
-    execute_action_with_persist(api, notifier, state, action, now_ms, &mut noop)
-}
-
-pub fn execute_action_with_persist(
-    api: &dyn ServiceDeskApi,
-    notifier: &dyn Notifier,
-    state: &mut State,
-    action: &EscalationAction,
-    now_ms: i64,
-    persist: &mut dyn FnMut(&State) -> Result<()>,
-) -> Result<()> {
-    match action {
-        EscalationAction::Reminder { request_key, body } => {
-            api.add_comment(request_key, body)?;
-            state.record_mut(request_key).reminder_sent_at_ms = Some(now_ms);
-            persist_state(state, persist)?;
-        }
-        EscalationAction::LinkedTicket {
-            request_key,
-            payload,
-            age_days,
-            threshold_days,
-            addressee,
-        } => {
-            let record = state.record_mut(request_key);
-            record.linked_ticket_pending = true;
-            record.linked_ticket_key = None;
-            record.linked_ticket_sent_at_ms = None;
-            persist_state(state, persist)?;
-            let created = api.create_request(payload)?;
-            let record = state.record_mut(request_key);
-            record.linked_ticket_key = Some(created.issue_key.clone());
-            persist_state(state, persist)?;
-            let body = linked_ticket_comment_body(
-                addressee,
-                request_key,
-                &created.issue_key,
-                *age_days,
-                *threshold_days,
-            );
-            api.add_comment(request_key, &body)?;
-            let record = state.record_mut(request_key);
-            record.linked_ticket_pending = false;
-            record.linked_ticket_sent_at_ms = Some(now_ms);
-            persist_state(state, persist)?;
-        }
-        EscalationAction::CompleteLinkedTicket {
-            request_key,
-            linked_ticket_key,
-            age_days,
-            threshold_days,
-            addressee,
-        } => {
-            let body = linked_ticket_comment_body(
-                addressee,
-                request_key,
-                linked_ticket_key,
-                *age_days,
-                *threshold_days,
-            );
-            api.add_comment(request_key, &body)?;
-            let record = state.record_mut(request_key);
-            record.linked_ticket_pending = false;
-            record.linked_ticket_key = Some(linked_ticket_key.clone());
-            record.linked_ticket_sent_at_ms = Some(now_ms);
-            persist_state(state, persist)?;
-        }
-        EscalationAction::ChatNudge {
-            request_key,
-            channel,
-            message,
-            ..
-        } => {
-            notifier.send(channel.as_deref(), message)?;
-            state.record_mut(request_key).chat_nudge_sent_at_ms = Some(now_ms);
-            persist_state(state, persist)?;
-        }
-    }
-    Ok(())
-}
-
-fn persist_state(state: &State, persist: &mut dyn FnMut(&State) -> Result<()>) -> Result<()> {
-    persist(state).map_err(|error| anyhow::Error::new(PersistError(error)))
-}
-
-pub fn effective_threshold_days(config: &EscalationConfig, request: &Request) -> u32 {
-    let mut matched = Vec::new();
-    if let Some(label) = request.field_label("customfield_10202")
-        && let Some(days) = lookup_case_insensitive(&config.threshold_days_by_impact, &label)
-    {
-        matched.push(*days);
-    }
-    if let Some(label) = request.field_label("customfield_10208")
-        && let Some(days) = lookup_case_insensitive(&config.threshold_days_by_urgency, &label)
-    {
-        matched.push(*days);
-    }
-    matched.into_iter().min().unwrap_or(config.threshold_days)
-}
-
-pub fn elapsed_days(
-    reference_ms: i64,
-    now_ms: i64,
-    business_days: bool,
-    timezone: &str,
-    quiet_periods: &[QuietPeriod],
-) -> Result<u32> {
-    if now_ms <= reference_ms {
-        return Ok(0);
-    }
-    let tz = TimeZone::get(timezone).with_context(|| format!("unknown timezone {timezone}"))?;
-    let reference = Timestamp::from_millisecond(reference_ms)
-        .context("invalid reference timestamp")?
-        .to_zoned_datetime(tz.clone())
-        .date();
-    let now = Timestamp::from_millisecond(now_ms)
-        .context("invalid current timestamp")?
-        .to_zoned_datetime(tz)
-        .date();
-    if !business_days {
-        return Ok((now - reference).get_days().max(0) as u32);
-    }
-    let mut days = 0;
-    let mut date = reference;
-    while date < now {
-        date = date.tomorrow().context("date overflow")?;
-        if !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
-            && !quiet_periods.iter().any(|period| period.contains(date))
-        {
-            days += 1;
-        }
-    }
-    Ok(days)
-}
-
-fn local_date(ms: i64, timezone: &str) -> Result<Date> {
-    let tz = TimeZone::get(timezone).with_context(|| format!("unknown timezone {timezone}"))?;
-    let timestamp = Timestamp::from_millisecond(ms).context("invalid timestamp")?;
-    Ok(timestamp.to_zoned_datetime(tz).date())
-}
-
-pub fn reminder_comment_body(
-    config: &Config,
-    request: &Request,
-    url: &str,
-    age_days: u32,
-    threshold_days: u32,
-    classification: &Classification,
-) -> String {
-    let addressee = reminder_addressee(config, request);
-    format!(
-        "{addressee}Automated reminder from sd-ticket-escalator: {} has had no substantive public reply from the Service Desk for {} days (threshold {} business days; state: {}). Please provide a concrete update on next steps, or confirm the request is waiting on the requester. If this request belongs to another team, please assign it to the responsible team.\n{}\n\n{}",
-        url,
-        age_days,
-        threshold_days,
-        classification.label(),
-        REMINDER_MARKER,
-        automated_footer()
-    )
-}
-
-fn reminder_addressee(config: &Config, request: &Request) -> String {
-    let teams = request.components();
-    if let Some(mention) = teams
-        .iter()
-        .find_map(|team| config.escalation.team_mentions.get(team))
-    {
-        return format!("{} ", mention.trim());
-    }
-    if let Some(assignee) = individual_assignee(config, request) {
-        return format!("@{assignee} ");
-    }
-    fallback_addressee(config, request)
-}
-
-fn fallback_addressee(config: &Config, request: &Request) -> String {
-    if let Some(fallback) = config.escalation.fallback_addressee.as_deref() {
-        let fallback = fallback.trim();
-        if !fallback.is_empty() {
-            return format!("{fallback} ");
-        }
-    }
-    let teams = request.components();
-    if teams.is_empty() {
-        "Service Desk team: ".to_owned()
-    } else {
-        format!("Service Desk team ({}): ", teams.join(", "))
-    }
-}
-
-fn individual_assignee(config: &Config, request: &Request) -> Option<String> {
-    let assignee = request.assignee()?;
-    let assignee = assignee.trim();
-    let is_organization = config
-        .service_desk
-        .included_organizations
-        .iter()
-        .any(|organization| organization.eq_ignore_ascii_case(assignee));
-    if assignee.is_empty()
-        || assignee.eq_ignore_ascii_case("unassigned")
-        || assignee.chars().any(char::is_whitespace)
-        || is_organization
-    {
-        return None;
-    }
-    Some(assignee.to_owned())
-}
-
-pub fn linked_ticket_description(
-    addressee: &str,
-    request: &Request,
-    url: &str,
-    age_days: u32,
-    threshold_days: u32,
-    impact: Option<&str>,
-    urgency: Option<&str>,
-) -> String {
-    format!(
-        "{addressee}Linked higher-priority reminder for SD request {}.\n\nOriginal request: {} - {} ({})\nOriginal impact: {}; original urgency: {}\nReason: no substantive public reply after {} days (threshold {} business days).\nThis ticket links back to {} and keeps the original history in one place.",
-        request.key,
-        request.key,
-        request.summary(),
-        url,
-        impact.unwrap_or("unknown"),
-        urgency.unwrap_or("unknown"),
-        age_days,
-        threshold_days,
-        request.key
-    )
-}
-
-pub fn linked_ticket_comment_body(
-    addressee: &str,
-    original_key: &str,
-    new_key: &str,
-    age_days: u32,
-    threshold_days: u32,
-) -> String {
-    format!(
-        "{addressee}Linked higher-priority reminder ticket {new_key} created for {original_key} after {age_days} days without substantive public reply (threshold {threshold_days} business days).\n{LINKED_TICKET_MARKER} {new_key}\n\n{}",
-        automated_footer()
-    )
-}
-
 fn is_excluded_status(request: &Request, excluded: &[String]) -> bool {
     excluded
         .iter()
@@ -812,77 +555,6 @@ fn requester_label(request: &Request) -> String {
     request.reporter.display_name.clone()
 }
 
-fn is_low_impact(request: &Request) -> bool {
-    request
-        .field_label("customfield_10202")
-        .map(|label| label.eq_ignore_ascii_case("Low"))
-        .unwrap_or(false)
-}
-
-fn lookup_case_insensitive<'a>(map: &'a BTreeMap<String, u32>, key: &str) -> Option<&'a u32> {
-    map.iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
-        .map(|(_, value)| value)
-}
-
-fn upgrade_label(map: &BTreeMap<String, String>, label: Option<&str>) -> Option<String> {
-    let label = label?;
-    map.iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(label))
-        .map(|(_, target)| target.clone())
-        .or_else(|| Some(label.to_owned()))
-}
-
-fn choice_id(metadata: &[RequestTypeField], field_id: &str, label: &str) -> Result<String> {
-    let field = metadata
-        .iter()
-        .find(|field| field.field_id == field_id)
-        .with_context(|| format!("missing field metadata for {field_id}"))?;
-    field
-        .valid_values
-        .iter()
-        .find(|choice| choice.label.eq_ignore_ascii_case(label))
-        .map(|choice| choice.value.clone())
-        .with_context(|| format!("missing choice {label} for {field_id}"))
-}
-
-fn convert_field_value(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => {
-            let converted: Vec<Value> = items
-                .iter()
-                .filter_map(|item| {
-                    item.get("id")
-                        .and_then(Value::as_str)
-                        .map(|id| json!({"id": id}))
-                        .or_else(|| {
-                            if (item.is_object() && item.get("id").is_none())
-                                || matches!(
-                                    item,
-                                    Value::String(_) | Value::Number(_) | Value::Bool(_)
-                                )
-                            {
-                                Some(item.clone())
-                            } else {
-                                None
-                            }
-                        })
-                })
-                .collect();
-            if converted.is_empty() {
-                Value::Null
-            } else {
-                Value::Array(converted)
-            }
-        }
-        Value::Object(map) => match map.get("id").and_then(Value::as_str) {
-            Some(id) => json!({"id": id}),
-            None => value.clone(),
-        },
-        _ => value.clone(),
-    }
-}
-
 fn marker_comment(comments: &[Comment], marker: &str) -> Option<(i64, Option<String>)> {
     let mut matches: Vec<&Comment> = comments
         .iter()
@@ -914,6 +586,7 @@ mod tests {
     use crate::llm::TriageVerdict;
     use crate::notifier::Notifier;
     use crate::sd::{ApiTimestamp, ApiUser, CurrentStatus, RequestField};
+    use jiff::Timestamp;
 
     struct MockApi {
         requests: Vec<Request>,
@@ -922,6 +595,7 @@ mod tests {
         added_comments: RefCell<Vec<(String, String)>>,
         created: RefCell<Vec<CreateRequestPayload>>,
         fail_comment: std::cell::Cell<bool>,
+        field_fetches: RefCell<Vec<String>>,
     }
 
     impl MockApi {
@@ -933,6 +607,7 @@ mod tests {
                 added_comments: RefCell::new(Vec::new()),
                 created: RefCell::new(Vec::new()),
                 fail_comment: std::cell::Cell::new(false),
+                field_fetches: RefCell::new(Vec::new()),
             }
         }
 
@@ -952,6 +627,9 @@ mod tests {
         }
 
         fn get_request_type_fields(&self, request_type_id: &str) -> Result<Vec<RequestTypeField>> {
+            self.field_fetches
+                .borrow_mut()
+                .push(request_type_id.to_owned());
             Ok(self
                 .fields
                 .get(request_type_id)
@@ -2434,5 +2112,41 @@ mod tests {
         state.record_mut("SD-1").linked_ticket_pending = true;
         let error = plan_requests(&api, &config, &state, 10_000_000_000).unwrap_err();
         assert!(error.to_string().contains("interrupted before its key"));
+    }
+
+    #[test]
+    fn request_type_metadata_is_fetched_once_per_run() {
+        let mut config = config();
+        config.escalation.fallback_addressee = Some("Service Desk SUSE".to_owned());
+        let created = ms("2026-12-01T12:00:00+0000");
+        let reminder_ms = ms("2026-12-10T12:00:00+0000");
+        let now = ms("2026-12-17T12:00:00+0000");
+        let mut comments = HashMap::new();
+        for key in ["SD-1", "SD-2"] {
+            comments.insert(
+                key.to_owned(),
+                vec![comment(
+                    "1",
+                    "bot@example.com",
+                    reminder_ms,
+                    &format!("Reminder {REMINDER_MARKER}"),
+                )],
+            );
+        }
+        let api = MockApi::new(
+            vec![
+                request("SD-1", created, "Medium", "Medium"),
+                request("SD-2", created, "Medium", "Medium"),
+            ],
+            comments,
+        )
+        .with_fields("18", metadata());
+        let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
+        assert_eq!(assessments.len(), 2);
+        assert!(assessments.iter().all(|assessment| matches!(
+            assessment.next_action,
+            Some(EscalationAction::LinkedTicket { .. })
+        )));
+        assert_eq!(api.field_fetches.borrow().as_slice(), &["18".to_owned()]);
     }
 }

@@ -20,10 +20,14 @@ fn container_workflow_publishes_short_commit_image() {
     assert!(workflow.contains("packages: write"));
     assert!(workflow.contains("secrets.GHCR_PUSH_TOKEN"));
     assert!(workflow.contains("branches: [main]"));
-    assert!(workflow.contains("sha-${GITHUB_SHA:0:7}"));
-    assert!(workflow.contains("ghcr.io/okurz/sd-ticket-escalator:${tag}"));
-    assert!(workflow.contains("docker build --file Containerfile"));
-    assert!(workflow.contains("docker push"));
+    assert!(workflow.contains("paths:"));
+    assert!(workflow.contains("tag=sha-${GITHUB_SHA:0:7}"));
+    assert!(workflow.contains("ghcr.io/okurz/sd-ticket-escalator:${{ env.tag }}"));
+    assert!(workflow.contains("docker/setup-buildx-action@"));
+    assert!(workflow.contains("docker/login-action@"));
+    assert!(workflow.contains("docker/build-push-action@"));
+    assert!(workflow.contains("cache-from: type=gha"));
+    assert!(workflow.contains("cache-to: type=gha,mode=max"));
 }
 
 #[test]

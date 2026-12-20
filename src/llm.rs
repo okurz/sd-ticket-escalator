@@ -136,30 +136,29 @@ pub trait LlmTransport {
 const MAX_LLM_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct HttpLlmTransport {
-    allow_insecure_http: bool,
+    agent: ureq::Agent,
 }
 
 impl HttpLlmTransport {
-    pub fn new(allow_insecure_http: bool) -> Self {
-        Self {
-            allow_insecure_http,
-        }
-    }
-}
-
-impl LlmTransport for HttpLlmTransport {
-    fn post_json(&self, url: &str, body: &Value, timeout_seconds: u64) -> Result<Value> {
+    pub fn new(allow_insecure_http: bool, timeout_seconds: u64) -> Self {
         let timeout = Duration::from_secs(timeout_seconds.max(1));
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
             .timeout_recv_response(Some(timeout))
             .max_redirects(0)
-            .https_only(!self.allow_insecure_http)
+            .https_only(!allow_insecure_http)
             .build()
             .into();
+        Self { agent }
+    }
+}
+
+impl LlmTransport for HttpLlmTransport {
+    fn post_json(&self, url: &str, body: &Value, _timeout_seconds: u64) -> Result<Value> {
         let redacted = redact_url(url);
-        let mut response = agent
+        let mut response = self
+            .agent
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -248,7 +247,7 @@ pub fn build_llm_client(config: &LlmConfig) -> Option<Box<dyn LlmClient>> {
         base_url,
         config.model.clone(),
         config.timeout_seconds,
-        HttpLlmTransport::new(config.allow_insecure_http),
+        HttpLlmTransport::new(config.allow_insecure_http, config.timeout_seconds),
     )))
 }
 
@@ -765,7 +764,7 @@ mod tests {
             format!("http://{address}"),
             "default:latest",
             5,
-            HttpLlmTransport::new(true),
+            HttpLlmTransport::new(true, 5),
         );
         let input = TriageInput::from_request(&request(), &[], 20, 4000);
         let verdict = client.triage(&input).unwrap();
