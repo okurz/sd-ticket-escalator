@@ -16,14 +16,16 @@ merge_protections:
       - -label = merge-fast
       - -author = dependabot[bot]
     success_conditions:
-      - -label ~= ^acceptance-tests-needed|not-ready
-      # Mergify's own runs must not block the PR
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
-      - check-success = lint-commits
-      - check-success = fmt
-      - check-success = clippy
-      - check-success = test
-      - linear-history
+      - and: &common
+          - -label ~= ^acceptance-tests-needed|not-ready
+          # Ignore Mergify's own checks, bare or app-qualified; every other check must succeed
+          - '-check-failure ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - '-check-pending ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - '-check-skipped ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - '-check-neutral ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - '-check-stale ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - 'check-success ~= (?i)^(?!(?:@mergify/|mergify(?: .*)?$|rule:|summary$|merge protections$|configuration (?:changed|has been deleted)$))'
+          - linear-history
       - "#approved-reviews-by >= 1"
       - "#changes-requested-reviews-by = 0"
       - "#review-requested = 0"
@@ -33,13 +35,7 @@ merge_protections:
       - base = main
       - label = merge-fast
     success_conditions:
-      - -label ~= ^acceptance-tests-needed|not-ready
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
-      - check-success = lint-commits
-      - check-success = fmt
-      - check-success = clippy
-      - check-success = test
-      - linear-history
+      - and: *common
 
   - name: dependabot dependency bump
     if:
@@ -49,13 +45,7 @@ merge_protections:
       # A commit pushed on top of the bot's own is a code change, not a bump
       - -files ~= ^(?!Cargo\.(?:lock|toml)|\.github/workflows/[^/]+\.ya?ml$).+
     success_conditions:
-      - -label ~= ^acceptance-tests-needed|not-ready
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
-      - check-success = lint-commits
-      - check-success = fmt
-      - check-success = clippy
-      - check-success = test
-      - linear-history
+      - and: *common
       - "#changes-requested-reviews-by = 0"
 
   - name: dependabot other
@@ -66,12 +56,6 @@ merge_protections:
           - "#commits > 1"
           - files ~= ^(?!Cargo\.(lock|toml)|\.github/workflows/[^/]+\.ya?ml$).+
     success_conditions:
-      - -label ~= ^acceptance-tests-needed|not-ready
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
-      - check-success = lint-commits
-      - check-success = fmt
-      - check-success = clippy
-      - check-success = test
-      - linear-history
+      - and: *common
       - "#approved-reviews-by >= 1"
       - "#changes-requested-reviews-by = 0"
