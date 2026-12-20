@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::LlmDecisionRecord;
+use crate::security::check_sensitive_file_permissions;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -45,6 +47,7 @@ impl State {
         if !path.exists() {
             return Ok(Self::default());
         }
+        check_sensitive_file_permissions(path)?;
         let content = fs::read_to_string(path)
             .with_context(|| format!("reading state {}", path.display()))?;
         serde_json::from_str(&content).with_context(|| format!("parsing state {}", path.display()))
@@ -52,11 +55,37 @@ impl State {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
+            let existed = parent.exists();
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating state directory {}", parent.display()))?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let content = serde_json::to_string_pretty(self).context("serializing state")?;
-        fs::write(path, content).with_context(|| format!("writing state {}", path.display()))
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(path)
+            .with_context(|| format!("writing state {}", path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("writing state {}", path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing state {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("setting state permissions {}", path.display()))?;
+        }
+        Ok(())
     }
 
     pub fn record_mut(&mut self, request_key: &str) -> &mut RequestStateRecord {
@@ -134,11 +163,27 @@ mod tests {
         assert!(state.pending_process_events().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn state_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        State::default().save(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[test]
     fn invalid_state_is_an_error() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("state.json");
         fs::write(&path, "not json").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(State::load(&path).is_err());
     }
 }

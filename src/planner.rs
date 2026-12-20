@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
-use chrono_tz::Tz;
+use jiff::Timestamp;
+use jiff::civil::{Date, Weekday};
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use crate::classify::{Classification, classify};
@@ -74,7 +75,7 @@ pub struct RequestAssessment {
     pub reminder_sent: bool,
     pub linked_ticket_key: Option<String>,
     pub chat_nudge_sent: bool,
-    pub snoozed_until: Option<NaiveDate>,
+    pub snoozed_until: Option<Date>,
     pub llm_decision: Option<LlmDecisionRecord>,
     pub llm_suppressed: bool,
 }
@@ -537,41 +538,35 @@ pub fn elapsed_days(
     if now_ms <= reference_ms {
         return Ok(0);
     }
-    let tz: Tz = timezone
-        .parse()
-        .with_context(|| format!("unknown timezone {timezone}"))?;
-    let reference = DateTime::<Utc>::from_timestamp_millis(reference_ms)
-        .context("invalid reference timestamp")?;
-    let now =
-        DateTime::<Utc>::from_timestamp_millis(now_ms).context("invalid current timestamp")?;
-    let reference_date = reference.with_timezone(&tz).date_naive();
-    let now_date = now.with_timezone(&tz).date_naive();
+    let tz = TimeZone::get(timezone).with_context(|| format!("unknown timezone {timezone}"))?;
+    let reference = Timestamp::from_millisecond(reference_ms)
+        .context("invalid reference timestamp")?
+        .to_zoned_datetime(tz.clone())
+        .date();
+    let now = Timestamp::from_millisecond(now_ms)
+        .context("invalid current timestamp")?
+        .to_zoned_datetime(tz)
+        .date();
     if !business_days {
-        return Ok((now_date - reference_date).num_days().max(0) as u32);
+        return Ok((now - reference).get_days().max(0) as u32);
     }
     let mut days = 0;
-    let mut date = reference_date;
-    while date < now_date {
-        if let Some(next) = date.succ_opt() {
-            date = next;
-            if !matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
-                && !quiet_periods.iter().any(|period| period.contains(date))
-            {
-                days += 1;
-            }
-        } else {
-            break;
+    let mut date = reference;
+    while date < now {
+        date = date.tomorrow().context("date overflow")?;
+        if !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
+            && !quiet_periods.iter().any(|period| period.contains(date))
+        {
+            days += 1;
         }
     }
     Ok(days)
 }
 
-fn local_date(ms: i64, timezone: &str) -> Result<chrono::NaiveDate> {
-    let tz: Tz = timezone
-        .parse()
-        .with_context(|| format!("unknown timezone {timezone}"))?;
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(ms).context("invalid timestamp")?;
-    Ok(timestamp.with_timezone(&tz).date_naive())
+fn local_date(ms: i64, timezone: &str) -> Result<Date> {
+    let tz = TimeZone::get(timezone).with_context(|| format!("unknown timezone {timezone}"))?;
+    let timestamp = Timestamp::from_millisecond(ms).context("invalid timestamp")?;
+    Ok(timestamp.to_zoned_datetime(tz).date())
 }
 
 pub fn reminder_comment_body(
@@ -952,9 +947,9 @@ mod tests {
     }
 
     fn ms(iso8601: &str) -> i64 {
-        DateTime::parse_from_str(iso8601, "%Y-%m-%dT%H:%M:%S%z")
+        Timestamp::strptime("%Y-%m-%dT%H:%M:%S%z", iso8601)
             .unwrap()
-            .timestamp_millis()
+            .as_millisecond()
     }
 
     fn user(name: &str) -> ApiUser {
@@ -1527,7 +1522,7 @@ mod tests {
             )],
         );
         let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
-        let until = chrono::NaiveDate::from_ymd_opt(2027, 1, 20).unwrap();
+        let until = Date::new(2027, 1, 20).unwrap();
         for now in [
             ms("2027-01-10T12:00:00+0000"),
             ms("2027-01-19T12:00:00+0000"),
@@ -1676,7 +1671,7 @@ mod tests {
         assert!(assessments[0].next_action.is_none());
         assert_eq!(
             assessments[0].snoozed_until,
-            chrono::NaiveDate::from_ymd_opt(2027, 1, 25)
+            Some(Date::new(2027, 1, 25).unwrap())
         );
         let after = plan_requests(
             &api,
@@ -1908,7 +1903,7 @@ mod tests {
             .push(crate::config::IgnoredRequest {
                 key: "SD-1".to_owned(),
                 reason: "outside team".to_owned(),
-                date: chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+                date: Date::new(2026, 12, 17).unwrap(),
             });
         let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);

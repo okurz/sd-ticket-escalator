@@ -7,6 +7,15 @@ fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sd-ticket-escalator"))
 }
 
+fn write_private(path: &std::path::Path, content: &str) {
+    fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 #[test]
 fn prints_version() {
     let output = binary()
@@ -46,7 +55,7 @@ fn live_and_dry_run_flags_conflict() {
 fn invalid_config_fails_with_parse_error() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("config.toml");
-    fs::write(&config_path, "[service_desk]\nunknown_field = true\n").unwrap();
+    write_private(&config_path, "[service_desk]\nunknown_field = true\n");
     let output = binary()
         .args(["audit", "--config"])
         .arg(&config_path)
@@ -74,14 +83,13 @@ fn missing_token_fails_before_network() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("config.toml");
     let token_path = dir.path().join("missing-token");
-    fs::write(
+    write_private(
         &config_path,
-        format!(
+        &format!(
             "[service_desk]\nbase_url = \"https://example.invalid\"\ntoken_file = \"{}\"\n",
             token_path.display()
         ),
-    )
-    .unwrap();
+    );
     let output = binary()
         .args(["audit", "--config"])
         .arg(&config_path)

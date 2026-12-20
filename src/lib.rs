@@ -7,6 +7,7 @@ pub mod llm;
 pub mod notifier;
 pub mod planner;
 pub mod sd;
+pub mod security;
 pub mod snooze;
 pub mod state;
 pub mod tracking;

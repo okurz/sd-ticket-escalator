@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::classify::{ESCALATION_MARKER_PREFIX, is_requester};
 use crate::config::LlmConfig;
 use crate::sd::{Comment, Request};
+use crate::security::redact_url;
 
 pub const SUPPRESS_MIN_CONFIDENCE_PERCENT: u8 = 80;
 
@@ -132,24 +133,45 @@ pub trait LlmTransport {
     fn post_json(&self, url: &str, body: &Value, timeout_seconds: u64) -> Result<Value>;
 }
 
-pub struct HttpLlmTransport;
+const MAX_LLM_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub struct HttpLlmTransport {
+    allow_insecure_http: bool,
+}
+
+impl HttpLlmTransport {
+    pub fn new(allow_insecure_http: bool) -> Self {
+        Self {
+            allow_insecure_http,
+        }
+    }
+}
 
 impl LlmTransport for HttpLlmTransport {
     fn post_json(&self, url: &str, body: &Value, timeout_seconds: u64) -> Result<Value> {
+        let timeout = Duration::from_secs(timeout_seconds.max(1));
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(timeout_seconds.max(1))))
+            .timeout_global(Some(timeout))
+            .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
+            .timeout_recv_response(Some(timeout))
+            .max_redirects(0)
+            .https_only(!self.allow_insecure_http)
             .build()
             .into();
+        let redacted = redact_url(url);
         let mut response = agent
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
             .send_json(body)
-            .with_context(|| format!("POST {url}"))?;
-        response
+            .with_context(|| format!("POST {redacted}"))?;
+        let bytes = response
             .body_mut()
-            .read_json()
-            .with_context(|| format!("reading JSON from {url}"))
+            .with_config()
+            .limit(MAX_LLM_RESPONSE_BYTES)
+            .read_to_vec()
+            .with_context(|| format!("reading JSON from {redacted}"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {redacted}"))
     }
 }
 
@@ -226,7 +248,7 @@ pub fn build_llm_client(config: &LlmConfig) -> Option<Box<dyn LlmClient>> {
         base_url,
         config.model.clone(),
         config.timeout_seconds,
-        HttpLlmTransport,
+        HttpLlmTransport::new(config.allow_insecure_http),
     )))
 }
 
@@ -600,6 +622,10 @@ mod tests {
         config.base_url = "ftp://llm.example".to_owned();
         assert!(build_llm_client(&config).is_none());
         config.base_url = "http://llm.example:11434".to_owned();
+        assert!(build_llm_client(&config).is_none());
+        config.allow_insecure_http = true;
+        assert!(build_llm_client(&config).is_some());
+        config.base_url = "https://llm.example:11434".to_owned();
         assert!(build_llm_client(&config).is_some());
     }
 
@@ -739,7 +765,7 @@ mod tests {
             format!("http://{address}"),
             "default:latest",
             5,
-            HttpLlmTransport,
+            HttpLlmTransport::new(true),
         );
         let input = TriageInput::from_request(&request(), &[], 20, 4000);
         let verdict = client.triage(&input).unwrap();

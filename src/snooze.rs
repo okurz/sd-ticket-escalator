@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use jiff::civil::Date;
 
 use crate::classify::{ESCALATION_MARKER_PREFIX, TRIAGE_NOTICE_PHRASE};
 use crate::sd::{ApiUser, Comment};
@@ -7,7 +7,7 @@ pub const PROJECT_LINK: &str = "[sd-ticket-escalator|https://github.com/okurz/sd
 pub const SNOOZE_INSTRUCTION: &str =
     "To pause reminders, reply on the request with: don't remind before YYYY-MM-DD";
 
-pub fn parse_directive(body: &str) -> Option<NaiveDate> {
+pub fn parse_directive(body: &str) -> Option<Date> {
     let normalized = body.replace(['’', '‘'], "'").to_lowercase();
     let tokens = tokenize(&normalized);
     let mut latest = None;
@@ -110,7 +110,7 @@ fn edit_distance_at_most_one(left: &str, right: &str) -> bool {
     edits <= 1
 }
 
-pub fn latest_snooze_directive(comments: &[Comment], acting_account: &str) -> Option<NaiveDate> {
+pub fn latest_snooze_directive(comments: &[Comment], acting_account: &str) -> Option<Date> {
     let mut sorted: Vec<&Comment> = comments
         .iter()
         .filter(|comment| {
@@ -136,8 +136,8 @@ pub fn latest_snooze_directive(comments: &[Comment], acting_account: &str) -> Op
 pub fn active_snooze_until(
     comments: &[Comment],
     acting_account: &str,
-    today: NaiveDate,
-) -> Option<NaiveDate> {
+    today: Date,
+) -> Option<Date> {
     latest_snooze_directive(comments, acting_account).filter(|date| *date > today)
 }
 
@@ -145,7 +145,7 @@ pub fn automated_footer() -> String {
     format!("{PROJECT_LINK}\n{SNOOZE_INSTRUCTION}")
 }
 
-fn parse_iso_date(token: &str) -> Option<NaiveDate> {
+fn parse_iso_date(token: &str) -> Option<Date> {
     let bytes = token.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -157,7 +157,7 @@ fn parse_iso_date(token: &str) -> Option<NaiveDate> {
     {
         return None;
     }
-    NaiveDate::parse_from_str(token, "%Y-%m-%d").ok()
+    token.parse::<Date>().ok()
 }
 
 fn is_acting_account(author: &ApiUser, acting_account: &str) -> bool {
@@ -201,8 +201,8 @@ mod tests {
         }
     }
 
-    fn date(raw: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(raw, "%Y-%m-%d").unwrap()
+    fn date(raw: &str) -> Date {
+        raw.parse::<Date>().unwrap()
     }
 
     #[test]

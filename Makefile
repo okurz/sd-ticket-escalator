@@ -32,6 +32,10 @@ tidy: ## Format code and fix linting issues
 check-lock: ## Verify Cargo.lock is in sync with Cargo.toml
 	$(CARGO) metadata --locked --format-version 1 >/dev/null
 
+.PHONY: check-security
+check-security: ## Check dependencies for advisories, licenses, and banned crates
+	cargo deny check
+
 # aggregate targets
 
 .PHONY: checkstyle
@@ -40,7 +44,7 @@ checkstyle: ## Run fast style and static analysis checks
 
 .PHONY: checkstyle-all
 checkstyle-all: ## Run all style and static analysis checks
-	@$(MAKE) checkstyle
+	@$(MAKE) -j checkstyle check-security
 
 .PHONY: test
 test: ## Run all tests with style checks

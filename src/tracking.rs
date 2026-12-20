@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use crate::snooze::automated_footer;
 use crate::state::ReminderEvent;
@@ -12,8 +13,9 @@ pub fn render_process_update(events: &[&ReminderEvent]) -> Option<String> {
     let dates: BTreeSet<String> = events
         .iter()
         .filter_map(|event| {
-            DateTime::<Utc>::from_timestamp_millis(event.timestamp_ms)
-                .map(|time| time.format("%Y-%m-%d").to_string())
+            Timestamp::from_millisecond(event.timestamp_ms)
+                .ok()
+                .map(|time| time.to_zoned_datetime(TimeZone::UTC).date().to_string())
         })
         .collect();
     let mut by_team: BTreeMap<String, Vec<&ReminderEvent>> = BTreeMap::new();

@@ -1,7 +1,7 @@
 use std::fs;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 
 use crate::cli::{Cli, Command};
 use crate::config::Config;
@@ -10,10 +10,12 @@ use crate::llm::{LlmClient, build_llm_client};
 use crate::notifier::{Notifier, build_notifier};
 use crate::planner::{EscalationAction, execute_action, plan_requests_with_llm};
 use crate::sd::{HttpServiceDeskClient, ServiceDeskApi, UreqTransport};
+use crate::security::check_sensitive_file_permissions;
 use crate::state::{ReminderEvent, State};
 use crate::tracking::render_process_update;
 
 pub fn run(cli: Cli, config: Config) -> Result<()> {
+    config.validate()?;
     let state_path = config.runtime.state_path()?;
     if cli.command == Command::ProcessUpdate {
         let state = State::load(&state_path)?;
@@ -25,13 +27,14 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
     }
     let dry_run = cli.dry_run(&config);
     let token = load_token(&config)?;
-    let transport = UreqTransport::new(token);
+    let transport =
+        UreqTransport::with_insecure_http(token, config.service_desk.allow_insecure_http);
     let api = HttpServiceDeskClient::new(
         config.service_desk.base_url.clone(),
         config.service_desk.service_desk_id,
         transport,
     );
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
     let mut state = State::load(&state_path)?;
     let notifier = if cli.command == Command::Run && !dry_run {
         Some(build_notifier(&config.notifications)?)
@@ -56,6 +59,8 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
 
 pub fn load_token(config: &Config) -> Result<String> {
     let path = config.service_desk.token_path()?;
+    check_sensitive_file_permissions(&path)
+        .with_context(|| format!("reading token file {}", path.display()))?;
     let token = fs::read_to_string(&path)
         .with_context(|| format!("reading token file {}", path.display()))?;
     let token = token.trim();
@@ -447,7 +452,7 @@ mod tests {
             .push(crate::config::IgnoredRequest {
                 key: "SD-1".to_owned(),
                 reason: "outside team".to_owned(),
-                date: chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+                date: jiff::civil::Date::new(2026, 12, 17).unwrap(),
             });
         let output = execute_with_api(
             &api,
@@ -591,6 +596,11 @@ mod tests {
         assert!(load_token(&config).is_err());
         let valid = dir.path().join("valid");
         fs::write(&valid, "token-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&valid, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         config.service_desk.token_file = valid;
         assert_eq!(load_token(&config).unwrap(), "token-value");
     }
