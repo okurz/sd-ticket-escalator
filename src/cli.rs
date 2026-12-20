@@ -32,6 +32,8 @@ pub enum Command {
     Digest,
     /// Print the proposed consolidated SD tracking comment from local history
     ProcessUpdate,
+    /// Validate config, secrets, and state offline without network calls
+    Check,
 }
 
 impl Command {
@@ -41,6 +43,7 @@ impl Command {
             Self::Run => "run",
             Self::Digest => "digest",
             Self::ProcessUpdate => "process-update",
+            Self::Check => "check",
         }
     }
 }

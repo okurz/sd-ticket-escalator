@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use jiff::civil::Date;
 use serde_json::{Value, json};
 
@@ -95,6 +95,13 @@ impl RequestAssessment {
     }
 }
 
+pub struct PlanOutcome {
+    pub total_requests: usize,
+    pub excluded_requests: usize,
+    pub assessments: Vec<RequestAssessment>,
+    pub failures: Vec<String>,
+}
+
 pub fn plan_requests(
     api: &dyn ServiceDeskApi,
     config: &Config,
@@ -111,23 +118,50 @@ pub fn plan_requests_with_llm(
     now_ms: i64,
     llm: Option<&dyn LlmClient>,
 ) -> Result<Vec<RequestAssessment>> {
+    let outcome = plan_requests_with_llm_outcome(api, config, state, now_ms, llm)?;
+    if !outcome.failures.is_empty() {
+        bail!("failed to plan requests:\n{}", outcome.failures.join("\n"));
+    }
+    Ok(outcome.assessments)
+}
+
+pub fn plan_requests_with_llm_outcome(
+    api: &dyn ServiceDeskApi,
+    config: &Config,
+    state: &State,
+    now_ms: i64,
+    llm: Option<&dyn LlmClient>,
+) -> Result<PlanOutcome> {
     let api = CachingServiceDeskApi::new(api);
     let mut requests = api.list_requests()?;
     requests.sort_by(|left, right| left.key.cmp(&right.key));
+    let total_requests = requests.len();
+    let mut excluded_requests = 0;
     let mut assessments = Vec::new();
+    let mut failures = Vec::new();
     for request in requests {
         if is_excluded_status(&request, &config.service_desk.exclude_statuses)
             || config.service_desk.is_ignored(&request.key)
             || !reporter_matches_scope(&request.reporter, &config.service_desk)
         {
+            excluded_requests += 1;
             continue;
         }
-        let comments = api.list_comments(&request.key)?;
-        assessments.push(assess_request(
-            &api, config, state, &request, &comments, now_ms, llm,
-        )?);
+        let result = (|| -> Result<RequestAssessment> {
+            let comments = api.list_comments(&request.key)?;
+            assess_request(&api, config, state, &request, &comments, now_ms, llm)
+        })();
+        match result {
+            Ok(assessment) => assessments.push(assessment),
+            Err(error) => failures.push(format!("{}: {error:#}", request.key)),
+        }
     }
-    Ok(assessments)
+    Ok(PlanOutcome {
+        total_requests,
+        excluded_requests,
+        assessments,
+        failures,
+    })
 }
 
 struct CachingServiceDeskApi<'a> {
@@ -595,6 +629,7 @@ mod tests {
         added_comments: RefCell<Vec<(String, String)>>,
         created: RefCell<Vec<CreateRequestPayload>>,
         fail_comment: std::cell::Cell<bool>,
+        fail_comments_for: RefCell<Option<String>>,
         field_fetches: RefCell<Vec<String>>,
     }
 
@@ -607,6 +642,7 @@ mod tests {
                 added_comments: RefCell::new(Vec::new()),
                 created: RefCell::new(Vec::new()),
                 fail_comment: std::cell::Cell::new(false),
+                fail_comments_for: RefCell::new(None),
                 field_fetches: RefCell::new(Vec::new()),
             }
         }
@@ -623,6 +659,9 @@ mod tests {
         }
 
         fn list_comments(&self, request_key: &str) -> Result<Vec<Comment>> {
+            if self.fail_comments_for.borrow().as_deref() == Some(request_key) {
+                anyhow::bail!("comment fetch failed");
+            }
             Ok(self.comments.get(request_key).cloned().unwrap_or_default())
         }
 
@@ -2148,5 +2187,28 @@ mod tests {
             Some(EscalationAction::LinkedTicket { .. })
         )));
         assert_eq!(api.field_fetches.borrow().as_slice(), &["18".to_owned()]);
+    }
+
+    #[test]
+    fn partial_read_failure_keeps_other_requests_and_reports_failure() {
+        let config = config();
+        let api = MockApi::new(
+            vec![
+                request("SD-1", 0, "Medium", "Medium"),
+                request("SD-2", 0, "Medium", "Medium"),
+            ],
+            HashMap::new(),
+        );
+        *api.fail_comments_for.borrow_mut() = Some("SD-1".to_owned());
+        let outcome =
+            plan_requests_with_llm_outcome(&api, &config, &State::default(), 10_000_000_000, None)
+                .unwrap();
+        assert_eq!(outcome.total_requests, 2);
+        assert_eq!(outcome.excluded_requests, 0);
+        assert_eq!(outcome.assessments.len(), 1);
+        assert_eq!(outcome.assessments[0].request_key, "SD-2");
+        assert_eq!(outcome.failures.len(), 1);
+        assert!(outcome.failures[0].contains("SD-1"));
+        assert!(plan_requests(&api, &config, &State::default(), 10_000_000_000).is_err());
     }
 }

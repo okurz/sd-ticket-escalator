@@ -38,6 +38,7 @@ fn help_lists_commands_and_mode_flags() {
     assert!(text.contains("run"));
     assert!(text.contains("digest"));
     assert!(text.contains("process-update"));
+    assert!(text.contains("check"));
     assert!(text.contains("--live"));
     assert!(text.contains("--dry-run"));
 }
@@ -111,4 +112,31 @@ fn config_path_can_come_from_environment() {
         .expect("binary should run");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field"));
+}
+
+#[test]
+fn check_command_validates_offline_configuration() {
+    let dir = tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let token_path = dir.path().join("token");
+    let state_path = dir.path().join("state.json");
+    write_private(&token_path, "token-value\n");
+    write_private(
+        &config_path,
+        &format!(
+            "[service_desk]\nbase_url = \"https://example.invalid\"\ntoken_file = \"{}\"\n[runtime]\nstate_file = \"{}\"\n",
+            token_path.display(),
+            state_path.display()
+        ),
+    );
+    let output = binary()
+        .args(["check", "--config"])
+        .arg(&config_path)
+        .output()
+        .expect("binary should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("configuration valid"));
+    assert!(stdout.contains("not created yet"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("summary: check=ok"));
 }

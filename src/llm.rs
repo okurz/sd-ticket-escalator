@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::classify::{ESCALATION_MARKER_PREFIX, is_requester};
 use crate::config::LlmConfig;
+use crate::retry::{RetryPolicy, RetryableError, retry_read};
 use crate::sd::{Comment, Request};
 use crate::security::redact_url;
 
@@ -147,6 +148,7 @@ impl HttpLlmTransport {
             .timeout_connect(Some(timeout.min(Duration::from_secs(10))))
             .timeout_recv_response(Some(timeout))
             .max_redirects(0)
+            .http_status_as_error(false)
             .https_only(!allow_insecure_http)
             .build()
             .into();
@@ -164,6 +166,23 @@ impl LlmTransport for HttpLlmTransport {
             .header("Accept", "application/json")
             .send_json(body)
             .with_context(|| format!("POST {redacted}"))?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            let message = format!("POST {redacted} returned HTTP {status}");
+            if status == 429 || status >= 500 {
+                return Err(anyhow::Error::new(RetryableError {
+                    retry_after,
+                    message,
+                }));
+            }
+            return Err(anyhow::anyhow!(message));
+        }
         let bytes = response
             .body_mut()
             .with_config()
@@ -216,10 +235,22 @@ impl<T: LlmTransport> LlmClient for OllamaClient<T> {
                 {"role": "user", "content": input.prompt_text},
             ],
         });
-        let response = self
-            .transport
-            .post_json(&self.chat_url(), &payload, self.timeout_seconds)
-            .context("calling LLM triage endpoint")?;
+        let url = self.chat_url();
+        let response = retry_read(
+            &RetryPolicy::default(),
+            || {
+                self.transport
+                    .post_json(&url, &payload, self.timeout_seconds)
+                    .context("calling LLM triage endpoint")
+            },
+            |delay| {
+                eprintln!(
+                    "warning: retrying LLM triage request after {}ms",
+                    delay.as_millis()
+                );
+                std::thread::sleep(delay);
+            },
+        )?;
         parse_ollama_response(&response)
     }
 }
@@ -773,5 +804,35 @@ mod tests {
         let request_text = server.join().unwrap();
         assert!(request_text.starts_with("POST /api/chat HTTP/1.1"));
         assert!(request_text.contains("default:latest"));
+    }
+
+    struct RetryOnceTransport {
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl LlmTransport for RetryOnceTransport {
+        fn post_json(&self, _url: &str, _body: &Value, _timeout_seconds: u64) -> Result<Value> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 1 {
+                Err(anyhow::Error::new(RetryableError {
+                    retry_after: Some(Duration::ZERO),
+                    message: "HTTP 503".to_owned(),
+                }))
+            } else {
+                Ok(response("parked_no_reply_needed", "Waiting on vendor", 0.9))
+            }
+        }
+    }
+
+    #[test]
+    fn llm_client_retries_retryable_transport_errors() {
+        let transport = RetryOnceTransport {
+            calls: std::cell::Cell::new(0),
+        };
+        let client = OllamaClient::new("https://llm.example", "default:latest", 5, transport);
+        let input = TriageInput::from_request(&request(), &[], 20, 4000);
+        let verdict = client.triage(&input).unwrap();
+        assert_eq!(verdict.decision, LlmVerdict::ParkedNoReplyNeeded);
+        assert_eq!(client.transport.calls.get(), 2);
     }
 }

@@ -1,16 +1,18 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 
 use crate::cli::{Cli, Command};
-use crate::config::Config;
+use crate::config::{Config, NotificationBackend};
 use crate::digest::render_digest;
 use crate::llm::{LlmClient, build_llm_client};
 use crate::notifier::{Notifier, build_notifier};
 use crate::planner::{
-    EscalationAction, PersistError, execute_action_with_persist, plan_requests_with_llm,
+    EscalationAction, PersistError, PlanOutcome, execute_action_with_persist,
+    plan_requests_with_llm_outcome,
 };
 use crate::sd::{HttpServiceDeskClient, ServiceDeskApi, UreqTransport};
 use crate::security::check_sensitive_file_permissions;
@@ -26,6 +28,16 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
         let output = render_process_update(&events)
             .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
         print!("{output}");
+        return Ok(());
+    }
+    if cli.command == Command::Check {
+        let started = Instant::now();
+        let output = check_configuration(&config)?;
+        print!("{output}");
+        eprintln!(
+            "summary: check=ok elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
         return Ok(());
     }
     let dry_run = cli.dry_run(&config);
@@ -58,6 +70,7 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
     } else {
         &mut noop_persist
     };
+    let started = Instant::now();
     let result = execute_with_api_with_llm_result(
         &api,
         notifier.as_deref(),
@@ -74,9 +87,19 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
         },
     )?;
     print!("{}", result.output);
+    eprintln!(
+        "summary: requests={} excluded={} request_failures={} actions_planned={} actions_executed={} actions_failed={} elapsed_ms={}",
+        result.total_requests,
+        result.excluded_requests,
+        result.request_failures,
+        result.actions_planned,
+        result.actions_executed,
+        result.actions_failed,
+        started.elapsed().as_millis()
+    );
     if !result.failures.is_empty() {
         bail!(
-            "run failed for {} action(s):\n{}",
+            "run failed for {} error(s):\n{}",
             result.failures.len(),
             result.failures.join("\n")
         );
@@ -97,9 +120,53 @@ pub fn load_token(config: &Config) -> Result<String> {
     Ok(token.to_owned())
 }
 
+pub fn check_configuration(config: &Config) -> Result<String> {
+    config.validate()?;
+    let token_path = config.service_desk.token_path()?;
+    load_token(config)?;
+    if !config.llm.base_url.trim().is_empty() || config.llm.base_url_file.is_some() {
+        config.llm.resolve_base_url()?;
+    }
+    let _notifier = build_notifier(&config.notifications)?;
+    let state_path = config.runtime.state_path()?;
+    let state_status = if state_path.exists() {
+        let state = State::load(&state_path)?;
+        format!(
+            "state: {} ok (schema_version={})",
+            state_path.display(),
+            state.schema_version
+        )
+    } else {
+        format!("state: {} not created yet", state_path.display())
+    };
+    let backend = match config.notifications.backend {
+        NotificationBackend::SlackWebhook => "slack_webhook",
+        NotificationBackend::Email => "email",
+    };
+    let llm_status = if config.llm.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    Ok(format!(
+        "configuration valid\nservice desk: {}\ntoken: {} ok\n{}\nllm: {}\nnotifications: {}\n",
+        config.service_desk.base_url,
+        token_path.display(),
+        state_status,
+        llm_status,
+        backend
+    ))
+}
+
 pub struct RunResult {
     pub output: String,
     pub failures: Vec<String>,
+    pub total_requests: usize,
+    pub excluded_requests: usize,
+    pub request_failures: usize,
+    pub actions_planned: usize,
+    pub actions_executed: usize,
+    pub actions_failed: usize,
 }
 
 pub fn execute_with_api(
@@ -163,6 +230,19 @@ struct ExecutionRequest<'a> {
     persist: &'a mut dyn FnMut(&State) -> Result<()>,
 }
 
+fn empty_run_result(output: String) -> RunResult {
+    RunResult {
+        output,
+        failures: Vec::new(),
+        total_requests: 0,
+        excluded_requests: 0,
+        request_failures: 0,
+        actions_planned: 0,
+        actions_executed: 0,
+        actions_failed: 0,
+    }
+}
+
 fn execute_with_api_with_llm_result(
     api: &dyn ServiceDeskApi,
     notifier: Option<&dyn Notifier>,
@@ -181,12 +261,22 @@ fn execute_with_api_with_llm_result(
         let events = pending_process_events(state, config);
         let output = render_process_update(&events)
             .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
-        return Ok(RunResult {
-            output,
-            failures: Vec::new(),
-        });
+        return Ok(empty_run_result(output));
     }
-    let assessments = plan_requests_with_llm(api, config, &*state, now_ms, llm)?;
+    let outcome = plan_requests_with_llm_outcome(api, config, &*state, now_ms, llm)?;
+    let PlanOutcome {
+        total_requests,
+        excluded_requests,
+        assessments,
+        mut failures,
+    } = outcome;
+    let request_failures = failures.len();
+    let actions_planned = assessments
+        .iter()
+        .filter(|assessment| assessment.next_action.is_some())
+        .count();
+    let mut actions_executed = 0;
+    let mut actions_failed = 0;
     if command == Command::Run && !dry_run {
         let mut llm_changed = false;
         for assessment in &assessments {
@@ -208,16 +298,30 @@ fn execute_with_api_with_llm_result(
         }
     }
     match command {
-        Command::Audit => Ok(RunResult {
-            output: assessments
+        Command::Audit => {
+            let mut output: String = assessments
                 .iter()
                 .map(|assessment| format!("{}\n", assessment.summary_line()))
-                .collect(),
-            failures: Vec::new(),
-        }),
+                .collect();
+            for failure in &failures {
+                output.push_str(&format!("FAILED {failure}\n"));
+            }
+            Ok(RunResult {
+                output,
+                failures,
+                total_requests,
+                excluded_requests,
+                request_failures,
+                actions_planned,
+                actions_executed,
+                actions_failed,
+            })
+        }
         Command::Run => {
             let mut output = String::new();
-            let mut failures = Vec::new();
+            for failure in &failures {
+                output.push_str(&format!("FAILED {failure}\n"));
+            }
             if dry_run {
                 for assessment in &assessments {
                     match &assessment.next_action {
@@ -232,7 +336,16 @@ fn execute_with_api_with_llm_result(
                         )),
                     }
                 }
-                return Ok(RunResult { output, failures });
+                return Ok(RunResult {
+                    output,
+                    failures,
+                    total_requests,
+                    excluded_requests,
+                    request_failures,
+                    actions_planned,
+                    actions_executed,
+                    actions_failed,
+                });
             }
             let notifier = notifier.context("live run requires a notifier")?;
             let mut stop_actions = false;
@@ -245,6 +358,7 @@ fn execute_with_api_with_llm_result(
                         execute_action_with_persist(api, notifier, state, action, now_ms, persist);
                     match action_result {
                         Ok(()) => {
+                            actions_executed += 1;
                             if matches!(action, EscalationAction::Reminder { .. }) {
                                 state.record_reminder_event(ReminderEvent {
                                     timestamp_ms: now_ms,
@@ -259,6 +373,7 @@ fn execute_with_api_with_llm_result(
                                     requester: assessment.requester.clone(),
                                 });
                                 if let Err(error) = persist(state) {
+                                    actions_failed += 1;
                                     failures.push(format!(
                                         "saving reminder event for {} failed: {error:#}",
                                         assessment.request_key
@@ -274,6 +389,7 @@ fn execute_with_api_with_llm_result(
                             ));
                         }
                         Err(error) => {
+                            actions_failed += 1;
                             if error.downcast_ref::<PersistError>().is_some() {
                                 failures.push(format!(
                                     "persisting state after {} for {} failed: {error:#}",
@@ -307,13 +423,37 @@ fn execute_with_api_with_llm_result(
                     failures.push(format!("saving pruned state failed: {error:#}"));
                 }
             }
-            Ok(RunResult { output, failures })
+            Ok(RunResult {
+                output,
+                failures,
+                total_requests,
+                excluded_requests,
+                request_failures,
+                actions_planned,
+                actions_executed,
+                actions_failed,
+            })
         }
-        Command::Digest => Ok(RunResult {
-            output: render_digest(&assessments),
-            failures: Vec::new(),
-        }),
-        Command::ProcessUpdate => unreachable!("handled before planning"),
+        Command::Digest => {
+            let mut output = render_digest(&assessments);
+            if !failures.is_empty() {
+                output.push_str("\n## Request failures\n");
+                for failure in &failures {
+                    output.push_str(&format!("- {failure}\n"));
+                }
+            }
+            Ok(RunResult {
+                output,
+                failures,
+                total_requests,
+                excluded_requests,
+                request_failures,
+                actions_planned,
+                actions_executed,
+                actions_failed,
+            })
+        }
+        Command::ProcessUpdate | Command::Check => unreachable!("handled before planning"),
     }
 }
 
@@ -736,5 +876,28 @@ mod tests {
         }
         config.service_desk.token_file = valid;
         assert_eq!(load_token(&config).unwrap(), "token-value");
+    }
+
+    #[test]
+    fn check_configuration_validates_files_and_state_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        fs::write(&token, "token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let state_path = dir.path().join("state.json");
+        let mut cfg = config();
+        cfg.service_desk.token_file = token;
+        cfg.runtime.state_file = state_path.clone();
+        let output = check_configuration(&cfg).unwrap();
+        assert!(output.contains("configuration valid"));
+        assert!(output.contains("not created yet"));
+        assert!(output.contains("notifications: slack_webhook"));
+        State::default().save(&state_path).unwrap();
+        let output = check_configuration(&cfg).unwrap();
+        assert!(output.contains("schema_version=1"));
     }
 }
