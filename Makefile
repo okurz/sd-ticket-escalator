@@ -54,6 +54,14 @@ check-actions: ## Lint GitHub Actions workflows
 check-manifests: ## Validate Kubernetes manifests against schemas
 	kubeconform -strict -ignore-missing-schemas -summary contrib/kubernetes/*.yaml
 
+.PHONY: check-static
+check-static: ## Lint YAML, GitHub Actions workflows, and Kubernetes manifests
+	@$(MAKE) -j check-yaml check-actions check-manifests
+
+.PHONY: check-msrv
+check-msrv: ## Check build with the minimum supported Rust 1.88.0 toolchain
+	cargo +1.88.0 check --locked --all-targets
+
 .PHONY: checkstyle
 checkstyle: ## Run fast style and static analysis checks
 	@$(MAKE) -j check-fmt check-clippy check-lock check-doc
@@ -64,7 +72,7 @@ coverage: ## Run tests with line coverage gate
 
 .PHONY: test
 test: ## Run all tests with style, security, static checks
-	@$(MAKE) -j test-unit checkstyle check-security check-yaml check-actions check-manifests
+	@$(MAKE) -j test-unit checkstyle check-security check-static
 
 .PHONY: setup-hooks
 setup-hooks: ## Install pre-commit git hooks

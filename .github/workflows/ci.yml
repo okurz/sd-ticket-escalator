@@ -45,7 +45,7 @@ jobs:
       - name: Install rustfmt
         run: rustup component add rustfmt
       - name: Check formatting
-        run: cargo fmt --all --check
+        run: make check-fmt
 
   clippy:
     runs-on: ubuntu-latest
@@ -58,7 +58,7 @@ jobs:
       - name: Install clippy
         run: rustup component add clippy
       - name: Clippy (warnings as errors)
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: make check-clippy
 
   test:
     runs-on: ubuntu-latest
@@ -68,11 +68,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5  # v2.8.2
-      - name: Check lockfile, docs, and run tests
-        run: |
-          cargo metadata --locked --format-version 1 >/dev/null
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-          cargo test --locked --all-targets
+      - name: Check lockfile
+        run: make check-lock
+      - name: Check rustdoc
+        run: make check-doc
+      - name: Run tests
+        run: make test-unit
 
   msrv:
     runs-on: ubuntu-latest
@@ -85,7 +86,7 @@ jobs:
       - name: Install MSRV toolchain
         run: rustup toolchain install 1.88.0 --profile minimal
       - name: Check MSRV build
-        run: cargo +1.88.0 check --locked --all-targets
+        run: make check-msrv
 
   static:
     runs-on: ubuntu-latest
@@ -104,7 +105,7 @@ jobs:
           go install github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Check YAML, workflows, and manifests
-        run: make check-yaml check-actions check-manifests
+        run: make check-static
 
   coverage:
     runs-on: ubuntu-latest
@@ -118,7 +119,7 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - name: Coverage gate
-        run: cargo llvm-cov --locked --all-targets --fail-under-lines 90
+        run: make coverage
 
   security:
     runs-on: ubuntu-latest
