@@ -89,3 +89,5 @@ tls_mode = "starttls"
 [runtime]
 timezone = "Europe/Berlin"
 state_file = "~/.local/state/sd-ticket-escalator/state.json"
+# Processed reminder events and inactive request records older than this are pruned.
+retention_days = 90

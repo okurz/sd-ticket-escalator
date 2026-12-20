@@ -383,6 +383,7 @@ impl EmailConfig {
 pub struct RuntimeConfig {
     pub timezone: String,
     pub state_file: PathBuf,
+    pub retention_days: u32,
 }
 
 impl Default for RuntimeConfig {
@@ -390,6 +391,7 @@ impl Default for RuntimeConfig {
         Self {
             timezone: "Europe/Berlin".to_owned(),
             state_file: PathBuf::from("~/.local/state/sd-ticket-escalator/state.json"),
+            retention_days: 90,
         }
     }
 }
@@ -554,6 +556,7 @@ mod tests {
             NotificationBackend::SlackWebhook
         );
         assert_eq!(config.runtime.timezone, "Europe/Berlin");
+        assert_eq!(config.runtime.retention_days, 90);
     }
 
     #[test]

@@ -58,3 +58,4 @@ data:
     [runtime]
     timezone = "Europe/Berlin"
     state_file = "/var/lib/sd-ticket-escalator/state.json"
+    retention_days = 90

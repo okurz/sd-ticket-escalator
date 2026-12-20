@@ -50,6 +50,18 @@ token out of the repository. See `SECURITY.md` for secret rotation.
 - Reminder events are recorded in the local state file and summarized in the
   digest's process problem section. `process-update` prints the proposed
   consolidated tracking comment from pending events.
+- Live `run` acquires an exclusive lock next to the state file and saves state
+  atomically (temp file, fsync, rename) after each successful action. A second
+  live run fails fast until the first exits. Processed events and inactive
+  request records older than `[runtime] retention_days` (default 90) are pruned;
+  pending events and pending linked-ticket records are kept. State files carry
+  `schema_version`; legacy files without it are accepted, future versions fail.
+- Failed actions are reported with `FAILED ...`, remaining requests are still
+  processed, successful progress is saved, and the run exits non-zero. If a
+  linked ticket was created but its follow-up comment failed, state records the
+  pending ticket key and the next run posts only the missing comment; if
+  creation was interrupted before the key was recorded, the run stops with a
+  manual recovery message instead of creating a duplicate ticket.
 - In-place priority changes are not performed. The linked reminder ticket uses
   the original request type and components, maps impact/urgency one level
   higher (capped at High), and links back to the original request.

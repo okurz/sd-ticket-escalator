@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 
 use anyhow::{Context, Result, bail};
@@ -8,10 +9,12 @@ use crate::config::Config;
 use crate::digest::render_digest;
 use crate::llm::{LlmClient, build_llm_client};
 use crate::notifier::{Notifier, build_notifier};
-use crate::planner::{EscalationAction, execute_action, plan_requests_with_llm};
+use crate::planner::{
+    EscalationAction, PersistError, execute_action_with_persist, plan_requests_with_llm,
+};
 use crate::sd::{HttpServiceDeskClient, ServiceDeskApi, UreqTransport};
 use crate::security::check_sensitive_file_permissions;
-use crate::state::{ReminderEvent, State};
+use crate::state::{ReminderEvent, State, acquire_state_lock};
 use crate::tracking::render_process_update;
 
 pub fn run(cli: Cli, config: Config) -> Result<()> {
@@ -35,24 +38,48 @@ pub fn run(cli: Cli, config: Config) -> Result<()> {
         transport,
     );
     let now_ms = Timestamp::now().as_millisecond();
+    let live = cli.command == Command::Run && !dry_run;
+    let _lock = if live {
+        Some(acquire_state_lock(&state_path)?)
+    } else {
+        None
+    };
     let mut state = State::load(&state_path)?;
-    let notifier = if cli.command == Command::Run && !dry_run {
+    let notifier = if live {
         Some(build_notifier(&config.notifications)?)
     } else {
         None
     };
-    let output = execute_with_api(
+    let llm = build_llm_client(&config.llm);
+    let mut save_state = |state: &State| state.save(&state_path);
+    let mut noop_persist = |_state: &State| Ok(());
+    let persist: &mut dyn FnMut(&State) -> Result<()> = if live {
+        &mut save_state
+    } else {
+        &mut noop_persist
+    };
+    let result = execute_with_api_with_llm_result(
         &api,
         notifier.as_deref(),
-        cli.command,
-        dry_run,
-        &config,
-        &mut state,
-        now_ms,
+        ExecutionRequest {
+            mode: ExecutionMode {
+                command: cli.command,
+                dry_run,
+            },
+            config: &config,
+            state: &mut state,
+            now_ms,
+            llm: llm.as_deref(),
+            persist,
+        },
     )?;
-    print!("{output}");
-    if cli.command == Command::Run && !dry_run {
-        state.save(&state_path)?;
+    print!("{}", result.output);
+    if !result.failures.is_empty() {
+        bail!(
+            "run failed for {} action(s):\n{}",
+            result.failures.len(),
+            result.failures.join("\n")
+        );
     }
     Ok(())
 }
@@ -68,6 +95,11 @@ pub fn load_token(config: &Config) -> Result<String> {
         bail!("token file {} is empty", path.display());
     }
     Ok(token.to_owned())
+}
+
+pub struct RunResult {
+    pub output: String,
+    pub failures: Vec<String>,
 }
 
 pub fn execute_with_api(
@@ -106,28 +138,86 @@ fn execute_with_api_with_llm(
     now_ms: i64,
     llm: Option<&dyn LlmClient>,
 ) -> Result<String> {
+    let mut noop_persist = |_state: &State| Ok(());
+    Ok(execute_with_api_with_llm_result(
+        api,
+        notifier,
+        ExecutionRequest {
+            mode,
+            config,
+            state,
+            now_ms,
+            llm,
+            persist: &mut noop_persist,
+        },
+    )?
+    .output)
+}
+
+struct ExecutionRequest<'a> {
+    mode: ExecutionMode,
+    config: &'a Config,
+    state: &'a mut State,
+    now_ms: i64,
+    llm: Option<&'a dyn LlmClient>,
+    persist: &'a mut dyn FnMut(&State) -> Result<()>,
+}
+
+fn execute_with_api_with_llm_result(
+    api: &dyn ServiceDeskApi,
+    notifier: Option<&dyn Notifier>,
+    request: ExecutionRequest<'_>,
+) -> Result<RunResult> {
+    let ExecutionRequest {
+        mode,
+        config,
+        state,
+        now_ms,
+        llm,
+        persist,
+    } = request;
     let ExecutionMode { command, dry_run } = mode;
     if command == Command::ProcessUpdate {
         let events = pending_process_events(state, config);
         let output = render_process_update(&events)
             .unwrap_or_else(|| "No pending reminder events for process tracking.\n".to_owned());
-        return Ok(output);
+        return Ok(RunResult {
+            output,
+            failures: Vec::new(),
+        });
     }
     let assessments = plan_requests_with_llm(api, config, &*state, now_ms, llm)?;
     if command == Command::Run && !dry_run {
+        let mut llm_changed = false;
         for assessment in &assessments {
-            if let Some(decision) = &assessment.llm_decision {
-                state.record_mut(&assessment.request_key).llm_decision = Some(decision.clone());
+            let record = state.record_mut(&assessment.request_key);
+            match &assessment.llm_decision {
+                Some(decision) if record.llm_decision.as_ref() != Some(decision) => {
+                    record.llm_decision = Some(decision.clone());
+                    llm_changed = true;
+                }
+                None if record.llm_decision.is_some() => {
+                    record.llm_decision = None;
+                    llm_changed = true;
+                }
+                _ => {}
             }
+        }
+        if llm_changed {
+            persist(state).context("saving state after updating LLM decisions")?;
         }
     }
     match command {
-        Command::Audit => Ok(assessments
-            .iter()
-            .map(|assessment| format!("{}\n", assessment.summary_line()))
-            .collect()),
+        Command::Audit => Ok(RunResult {
+            output: assessments
+                .iter()
+                .map(|assessment| format!("{}\n", assessment.summary_line()))
+                .collect(),
+            failures: Vec::new(),
+        }),
         Command::Run => {
             let mut output = String::new();
+            let mut failures = Vec::new();
             if dry_run {
                 for assessment in &assessments {
                     match &assessment.next_action {
@@ -142,44 +232,87 @@ fn execute_with_api_with_llm(
                         )),
                     }
                 }
-                return Ok(output);
+                return Ok(RunResult { output, failures });
             }
             let notifier = notifier.context("live run requires a notifier")?;
+            let mut stop_actions = false;
             for assessment in &assessments {
+                if stop_actions {
+                    break;
+                }
                 if let Some(action) = &assessment.next_action {
-                    execute_action(api, notifier, state, action, now_ms).with_context(|| {
-                        format!(
-                            "executing {} for {}",
-                            action.stage_label(),
-                            action.request_key()
-                        )
-                    })?;
-                    if matches!(action, EscalationAction::Reminder { .. }) {
-                        state.record_reminder_event(ReminderEvent {
-                            timestamp_ms: now_ms,
-                            request_key: assessment.request_key.clone(),
-                            url: assessment.url.clone(),
-                            classification: assessment.classification.label().to_owned(),
-                            age_days: assessment.age_days,
-                            threshold_days: assessment.threshold_days,
-                            impact: assessment.impact.clone(),
-                            urgency: assessment.urgency.clone(),
-                            teams: assessment.teams.clone(),
-                            requester: assessment.requester.clone(),
-                        });
+                    let action_result =
+                        execute_action_with_persist(api, notifier, state, action, now_ms, persist);
+                    match action_result {
+                        Ok(()) => {
+                            if matches!(action, EscalationAction::Reminder { .. }) {
+                                state.record_reminder_event(ReminderEvent {
+                                    timestamp_ms: now_ms,
+                                    request_key: assessment.request_key.clone(),
+                                    url: assessment.url.clone(),
+                                    classification: assessment.classification.label().to_owned(),
+                                    age_days: assessment.age_days,
+                                    threshold_days: assessment.threshold_days,
+                                    impact: assessment.impact.clone(),
+                                    urgency: assessment.urgency.clone(),
+                                    teams: assessment.teams.clone(),
+                                    requester: assessment.requester.clone(),
+                                });
+                                if let Err(error) = persist(state) {
+                                    failures.push(format!(
+                                        "saving reminder event for {} failed: {error:#}",
+                                        assessment.request_key
+                                    ));
+                                    stop_actions = true;
+                                    continue;
+                                }
+                            }
+                            output.push_str(&format!(
+                                "LIVE {}: {}\n",
+                                action.stage_label(),
+                                assessment.summary_line()
+                            ));
+                        }
+                        Err(error) => {
+                            if error.downcast_ref::<PersistError>().is_some() {
+                                failures.push(format!(
+                                    "persisting state after {} for {} failed: {error:#}",
+                                    action.stage_label(),
+                                    action.request_key()
+                                ));
+                                stop_actions = true;
+                            } else {
+                                let failure = format!(
+                                    "{} for {} failed: {error:#}",
+                                    action.stage_label(),
+                                    action.request_key()
+                                );
+                                failures.push(failure.clone());
+                                output.push_str(&format!("FAILED {failure}\n"));
+                            }
+                        }
                     }
-                    output.push_str(&format!(
-                        "LIVE {}: {}\n",
-                        action.stage_label(),
-                        assessment.summary_line()
-                    ));
                 } else {
                     output.push_str(&format!("{}\n", assessment.summary_line()));
                 }
             }
-            Ok(output)
+            if !stop_actions {
+                let active_keys: BTreeSet<String> = assessments
+                    .iter()
+                    .map(|assessment| assessment.request_key.clone())
+                    .collect();
+                if state.prune(config.runtime.retention_days, now_ms, &active_keys) {
+                    if let Err(error) = persist(state) {
+                        failures.push(format!("saving pruned state failed: {error:#}"));
+                    }
+                }
+            }
+            Ok(RunResult { output, failures })
         }
-        Command::Digest => Ok(render_digest(&assessments)),
+        Command::Digest => Ok(RunResult {
+            output: render_digest(&assessments),
+            failures: Vec::new(),
+        }),
         Command::ProcessUpdate => unreachable!("handled before planning"),
     }
 }
