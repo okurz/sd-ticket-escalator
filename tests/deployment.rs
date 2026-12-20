@@ -86,3 +86,35 @@ fn deployment_documentation_covers_rancher_rollout_and_rollback() {
     assert!(documentation.contains("kubectl"));
     assert!(documentation.contains("rollback") || documentation.contains("Rollback"));
 }
+
+#[test]
+fn example_and_kubernetes_configs_parse_and_validate() {
+    use sd_ticket_escalator::config::Config;
+    let example: Config = toml::from_str(&asset("config.example.toml")).unwrap();
+    example.validate().unwrap();
+    assert!(!example.escalation.live);
+    assert!(!example.service_desk.allow_insecure_http);
+    let configmap = asset("contrib/kubernetes/configmap.yaml");
+    let mut lines = configmap.lines();
+    let mut config_text = String::new();
+    let mut in_config = false;
+    for line in lines.by_ref() {
+        if line.trim() == "config.toml: |" {
+            in_config = true;
+            continue;
+        }
+        if in_config {
+            let Some(stripped) = line.strip_prefix("    ") else {
+                break;
+            };
+            config_text.push_str(stripped);
+            config_text.push('\n');
+        }
+    }
+    assert!(!config_text.is_empty());
+    let kube: Config = toml::from_str(&config_text).unwrap();
+    kube.validate().unwrap();
+    assert!(!kube.escalation.live);
+    assert_eq!(kube.service_desk.service_desk_id, 1);
+    assert_eq!(kube.runtime.retention_days, 90);
+}

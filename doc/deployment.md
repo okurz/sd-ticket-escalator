@@ -7,12 +7,19 @@ systemd user timers or manually.
 
 - Config: `~/.config/sd-ticket-escalator/config.toml` (override with
   `--config` or `SD_TICKET_ESCALATOR_CONFIG`)
-- Token file: `~/.config/sd-ticket-escalator/token` by default, mode `600`, read-only
-  access for the service user
-- State: `~/.local/state/sd-ticket-escalator/state.json`
+- Token file: `~/.config/sd-ticket-escalator/token` by default, mode `600`,
+  read-only access for the service user
+- State: `~/.local/state/sd-ticket-escalator/state.json`, written with mode
+  `600`
 
-Copy `config.example.toml` to the config path and keep the token out of the
-repository.
+Config, token, and LLM URL files must not be world-readable or group-writable;
+use `0600` locally. Kubernetes projected secret/config volumes may use
+group-readable `0440` with a dedicated service group. The binary rejects
+insecure permissions with an actionable error. For an existing state file
+created by an older version, run `chmod 600 state.json` before upgrading.
+
+Copy `config.example.toml` to the config path, `chmod 600` it, and keep the
+token out of the repository. See `SECURITY.md` for secret rotation.
 
 ## Mode and safety
 
@@ -21,6 +28,10 @@ repository.
 - `run` defaults to dry-run and only prints planned actions.
 - Live writes require explicit opt-in: set `[escalation] live = true` or pass
   `--live`; `--dry-run` overrides config and forces read-only behavior.
+- URLs require `https://` by default. Plain `http://` is only accepted when the
+  relevant section sets `allow_insecure_http = true` explicitly; use that only
+  for local testing or a trusted local endpoint. Webhook URLs and credentials
+  are redacted from error messages.
 - `digest` prints the weekly Markdown digest grouped by requester and team.
 - Reminder and linked-ticket stages are guarded by public SD comment markers;
   the linked ticket is delayed five business days after the reminder and the
@@ -39,6 +50,18 @@ repository.
 - Reminder events are recorded in the local state file and summarized in the
   digest's process problem section. `process-update` prints the proposed
   consolidated tracking comment from pending events.
+- Live `run` acquires an exclusive lock next to the state file and saves state
+  atomically (temp file, fsync, rename) after each successful action. A second
+  live run fails fast until the first exits. Processed events and inactive
+  request records older than `[runtime] retention_days` (default 90) are pruned;
+  pending events and pending linked-ticket records are kept. State files carry
+  `schema_version`; legacy files without it are accepted, future versions fail.
+- Failed actions are reported with `FAILED ...`, remaining requests are still
+  processed, successful progress is saved, and the run exits non-zero. If a
+  linked ticket was created but its follow-up comment failed, state records the
+  pending ticket key and the next run posts only the missing comment; if
+  creation was interrupted before the key was recorded, the run stops with a
+  manual recovery message instead of creating a duplicate ticket.
 - In-place priority changes are not performed. The linked reminder ticket uses
   the original request type and components, maps impact/urgency one level
   higher (capped at High), and links back to the original request.
@@ -118,7 +141,11 @@ compute decisions, while only live `run` saves the cache.
   `slack.webhook_url`).
 - `email`: send email through SMTP to a Slack channel email address (per-team
   recipient in `team_channels`; configure `smtp_host`, `smtp_port` and
-  `from_address`).
+  `from_address`). `tls_mode` defaults to `starttls`; `tls` uses implicit TLS.
+  `tls_mode = "none"` is only allowed for loopback SMTP hosts as an explicit
+  local relay opt-in. SMTP credentials use `username` plus a mode-checked
+  `password_file` (for example `~/.secrets/smtp_password`), never inline
+  passwords.
 
 ## systemd user timers
 

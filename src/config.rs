@@ -4,8 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::Date;
 use serde::Deserialize;
+
+use crate::security::validate_http_url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +25,7 @@ pub struct ServiceDeskConfig {
     pub base_url: String,
     pub service_desk_id: u64,
     pub token_file: PathBuf,
+    pub allow_insecure_http: bool,
     pub acting_account: String,
     pub included_reporters: Vec<String>,
     pub included_organizations: Vec<String>,
@@ -37,6 +40,7 @@ impl Default for ServiceDeskConfig {
             base_url: "https://sd.example.com".to_owned(),
             service_desk_id: 1,
             token_file: PathBuf::from("~/.config/sd-ticket-escalator/token"),
+            allow_insecure_http: false,
             acting_account: "bot@example.com".to_owned(),
             included_reporters: Vec::new(),
             included_organizations: Vec::new(),
@@ -68,7 +72,7 @@ impl ServiceDeskConfig {
 pub struct IgnoredRequest {
     pub key: String,
     pub reason: String,
-    pub date: NaiveDate,
+    pub date: Date,
 }
 
 impl<'de> Deserialize<'de> for IgnoredRequest {
@@ -93,7 +97,10 @@ impl<'de> Deserialize<'de> for IgnoredRequest {
         if reason.is_empty() {
             return Err(serde::de::Error::custom("ignored request reason is empty"));
         }
-        let date = NaiveDate::parse_from_str(raw.date.trim(), "%Y-%m-%d")
+        let date = raw
+            .date
+            .trim()
+            .parse::<Date>()
             .map_err(|error| serde::de::Error::custom(format!("invalid date: {error}")))?;
         Ok(Self {
             key: key.to_owned(),
@@ -109,6 +116,7 @@ pub struct LlmConfig {
     pub enabled: bool,
     pub base_url: String,
     pub base_url_file: Option<PathBuf>,
+    pub allow_insecure_http: bool,
     pub model: String,
     pub timeout_seconds: u64,
     pub max_comments: usize,
@@ -122,6 +130,7 @@ impl Default for LlmConfig {
             enabled: false,
             base_url: String::new(),
             base_url_file: None,
+            allow_insecure_http: false,
             model: "default:latest".to_owned(),
             timeout_seconds: 20,
             max_comments: 20,
@@ -143,8 +152,7 @@ impl LlmConfig {
             direct.to_owned()
         } else if let Some(path) = &self.base_url_file {
             let path = expand_tilde(path)?;
-            fs::read_to_string(&path)
-                .with_context(|| format!("reading LLM URL file {}", path.display()))?
+            crate::security::read_secret_file(&path, "LLM URL file")?
         } else {
             return Ok(None);
         };
@@ -152,13 +160,9 @@ impl LlmConfig {
         if url.is_empty() {
             return Err(anyhow!("LLM base URL is empty"));
         }
-        let valid_scheme = url
-            .split_once("://")
-            .is_some_and(|(scheme, rest)| matches!(scheme, "http" | "https") && !rest.is_empty());
-        if !valid_scheme {
-            return Err(anyhow!("LLM base URL must use http:// or https://: {url}"));
-        }
-        Ok(Some(url.to_owned()))
+        let url =
+            validate_http_url(url, self.allow_insecure_http).context("invalid LLM base URL")?;
+        Ok(Some(url))
     }
 
     pub fn force_substantive(&self, request_key: &str) -> bool {
@@ -170,8 +174,8 @@ impl LlmConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuietPeriod {
-    start: (u32, u32),
-    end: (u32, u32),
+    start: (i8, i8),
+    end: (i8, i8),
 }
 
 impl QuietPeriod {
@@ -186,7 +190,7 @@ impl QuietPeriod {
         })
     }
 
-    pub fn contains(&self, date: NaiveDate) -> bool {
+    pub fn contains(&self, date: Date) -> bool {
         let month_day = (date.month(), date.day());
         if self.start <= self.end {
             month_day >= self.start && month_day <= self.end
@@ -196,18 +200,18 @@ impl QuietPeriod {
     }
 }
 
-fn parse_month_day(raw: &str) -> Result<(u32, u32)> {
+fn parse_month_day(raw: &str) -> Result<(i8, i8)> {
     let (month, day) = raw
         .trim()
         .split_once('-')
         .ok_or_else(|| anyhow!("date {raw:?} must use MM-DD"))?;
-    let month: u32 = month
+    let month: i8 = month
         .parse()
         .with_context(|| format!("invalid month in {raw:?}"))?;
-    let day: u32 = day
+    let day: i8 = day
         .parse()
         .with_context(|| format!("invalid day in {raw:?}"))?;
-    if NaiveDate::from_ymd_opt(2024, month, day).is_none() {
+    if Date::new(2024, month, day).is_err() {
         return Err(anyhow!("invalid calendar date {raw:?}"));
     }
     Ok((month, day))
@@ -266,7 +270,7 @@ impl Default for EscalationConfig {
 }
 
 impl EscalationConfig {
-    pub fn is_quiet_date(&self, date: NaiveDate) -> bool {
+    pub fn is_quiet_date(&self, date: Date) -> bool {
         self.quiet_periods
             .iter()
             .any(|period| period.contains(date))
@@ -332,6 +336,7 @@ pub enum NotificationBackend {
 #[serde(default, deny_unknown_fields)]
 pub struct SlackConfig {
     pub webhook_url: Option<String>,
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -340,6 +345,18 @@ pub struct EmailConfig {
     pub smtp_host: String,
     pub smtp_port: u16,
     pub from_address: Option<String>,
+    pub username: Option<String>,
+    pub password_file: Option<PathBuf>,
+    pub tls_mode: TlsMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    #[default]
+    Starttls,
+    Tls,
+    None,
 }
 
 impl Default for EmailConfig {
@@ -348,7 +365,16 @@ impl Default for EmailConfig {
             smtp_host: "localhost".to_owned(),
             smtp_port: 25,
             from_address: None,
+            username: None,
+            password_file: None,
+            tls_mode: TlsMode::Starttls,
         }
+    }
+}
+
+impl EmailConfig {
+    pub fn password_path(&self) -> Result<Option<PathBuf>> {
+        self.password_file.as_deref().map(expand_tilde).transpose()
     }
 }
 
@@ -357,6 +383,7 @@ impl Default for EmailConfig {
 pub struct RuntimeConfig {
     pub timezone: String,
     pub state_file: PathBuf,
+    pub retention_days: u32,
 }
 
 impl Default for RuntimeConfig {
@@ -364,6 +391,7 @@ impl Default for RuntimeConfig {
         Self {
             timezone: "Europe/Berlin".to_owned(),
             state_file: PathBuf::from("~/.local/state/sd-ticket-escalator/state.json"),
+            retention_days: 90,
         }
     }
 }
@@ -390,12 +418,67 @@ impl Config {
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
+        crate::security::check_sensitive_file_permissions(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
         let content = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let config = toml::from_str(&content)
+        let config: Self = toml::from_str(&content)
             .with_context(|| format!("parsing config {}", path.display()))?;
+        config.validate()?;
         Ok(config)
     }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_http_url(
+            &self.service_desk.base_url,
+            self.service_desk.allow_insecure_http,
+        )
+        .context("invalid service_desk.base_url")?;
+        match self.notifications.backend {
+            NotificationBackend::SlackWebhook => {
+                if let Some(url) = &self.notifications.slack.webhook_url {
+                    validate_http_url(url, self.notifications.slack.allow_insecure_http)
+                        .context("invalid notifications.slack.webhook_url")?;
+                }
+                for (team, url) in &self.notifications.team_channels {
+                    validate_http_url(url, self.notifications.slack.allow_insecure_http)
+                        .with_context(|| format!("invalid notifications.team_channels[{team}]"))?;
+                }
+            }
+            NotificationBackend::Email => {
+                let smtp_host = self.notifications.email.smtp_host.trim();
+                if smtp_host.is_empty() {
+                    return Err(anyhow!("notifications.email.smtp_host is empty"));
+                }
+                if self.notifications.email.username.is_some()
+                    != self.notifications.email.password_file.is_some()
+                {
+                    return Err(anyhow!(
+                        "notifications.email.username and password_file must be configured together"
+                    ));
+                }
+                if self.notifications.email.tls_mode == TlsMode::None
+                    && !is_loopback_smtp_host(smtp_host)
+                {
+                    return Err(anyhow!(
+                        "notifications.email.tls_mode = \"none\" is only allowed for loopback smtp_host"
+                    ));
+                }
+            }
+        }
+        if !self.llm.base_url.trim().is_empty() {
+            validate_http_url(&self.llm.base_url, self.llm.allow_insecure_http)
+                .context("invalid llm.base_url")?;
+        }
+        Ok(())
+    }
+}
+
+fn is_loopback_smtp_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]"
+    )
 }
 
 pub fn default_config_path() -> Result<PathBuf> {
@@ -473,6 +556,7 @@ mod tests {
             NotificationBackend::SlackWebhook
         );
         assert_eq!(config.runtime.timezone, "Europe/Berlin");
+        assert_eq!(config.runtime.retention_days, 90);
     }
 
     #[test]
@@ -505,11 +589,11 @@ mod tests {
     #[test]
     fn quiet_period_matches_wrapping_year_dates() {
         let period = QuietPeriod::parse("12-22..01-07").unwrap();
-        assert!(!period.contains(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()));
-        assert!(period.contains(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()));
-        assert!(period.contains(NaiveDate::from_ymd_opt(2027, 1, 7).unwrap()));
-        assert!(!period.contains(NaiveDate::from_ymd_opt(2027, 1, 8).unwrap()));
-        assert!(!period.contains(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()));
+        assert!(!period.contains(Date::new(2026, 12, 21).unwrap()));
+        assert!(period.contains(Date::new(2026, 12, 22).unwrap()));
+        assert!(period.contains(Date::new(2027, 1, 7).unwrap()));
+        assert!(!period.contains(Date::new(2027, 1, 8).unwrap()));
+        assert!(!period.contains(Date::new(2026, 6, 1).unwrap()));
     }
 
     #[test]
@@ -561,7 +645,7 @@ mod tests {
         assert!(!config.service_desk.is_ignored("SD-1"));
         assert_eq!(
             config.service_desk.ignored_requests[0].date,
-            NaiveDate::from_ymd_opt(2026, 12, 17).unwrap()
+            Date::new(2026, 12, 17).unwrap()
         );
 
         for entry in [
@@ -583,6 +667,7 @@ mod tests {
                 [llm]
                 enabled = true
                 base_url = "http://llm.example:11434/"
+                allow_insecure_http = true
                 timeout_seconds = 7
                 max_comments = 5
                 max_body_chars = 1200
@@ -606,7 +691,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let url_file = dir.path().join("ollama_url");
         fs::write(&url_file, "http://llm.example:11434/\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&url_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut config = Config::default();
+        config.llm.allow_insecure_http = true;
         config.llm.base_url_file = Some(url_file.clone());
         assert_eq!(
             config.llm.resolve_base_url().unwrap().as_deref(),
@@ -639,6 +730,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "[runtime]\ntimezone = \"UTC\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let config = Config::from_file(&path).unwrap();
         assert_eq!(config.runtime.timezone, "UTC");
         assert_eq!(config.service_desk.service_desk_id, 1);
@@ -675,8 +771,45 @@ mod tests {
     }
 
     #[test]
+    fn config_validation_requires_explicit_insecure_opt_in() {
+        let mut config = Config::default();
+        config.validate().unwrap();
+        config.service_desk.base_url = "http://sd.example.com".to_owned();
+        assert!(config.validate().is_err());
+        config.service_desk.allow_insecure_http = true;
+        config.validate().unwrap();
+        config.notifications.slack.webhook_url =
+            Some("http://hooks.example/services/secret".to_owned());
+        assert!(config.validate().is_err());
+        config.notifications.slack.allow_insecure_http = true;
+        config.validate().unwrap();
+        let mut email_config = Config::default();
+        email_config.notifications.backend = NotificationBackend::Email;
+        email_config.notifications.email.from_address = Some("bot@example.test".to_owned());
+        email_config.notifications.email.tls_mode = TlsMode::None;
+        email_config.notifications.email.smtp_host = "mail.example.test".to_owned();
+        assert!(email_config.validate().is_err());
+        email_config.notifications.email.smtp_host = "localhost".to_owned();
+        email_config.validate().unwrap();
+    }
+
+    #[test]
+    fn from_file_rejects_insecure_config_permissions() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[runtime]\ntimezone = \"UTC\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(Config::from_file(&path).is_err());
+        }
+    }
+
+    #[test]
     fn example_config_parses() {
         let example: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        example.validate().unwrap();
         assert_eq!(example.service_desk.service_desk_id, 1);
         assert!(!example.escalation.live);
         assert_eq!(

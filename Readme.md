@@ -82,13 +82,25 @@ Notification backends: Slack webhook/Workflow URL or SMTP email-to-Slack
 channel, with per-team destination mapping. Deployment and systemd user timer
 examples are in `doc/deployment.md` and `contrib/systemd/`.
 
+## Security
+
+See [SECURITY.md](SECURITY.md) for private vulnerability reporting and secret
+handling. Tokens, LLM URL files, and config files must not be world-readable;
+state files are written with mode `0600`.
+
 ## Development
 
 Run `make help` for available targets.
 
+MSRV is Rust 1.88 (edition 2024 with let-chains).
+
 ```sh
-make test        # tests and style checks
-make checkstyle  # formatting, Clippy, lockfile check
+make test        # tests, style, security, YAML/Actions/manifest checks
+make checkstyle  # formatting, Clippy, lockfile, rustdoc checks
+make coverage    # tests with 90% line coverage gate (cargo-llvm-cov)
 make tidy        # format and apply Clippy fixes
 make setup-hooks # install pre-commit hooks
 ```
+
+Static checks need `yamllint`, `actionlint`, `kubeconform`, and security checks
+need `cargo-deny`; CI installs pinned versions.

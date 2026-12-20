@@ -4,6 +4,8 @@
 base_url = "https://sd.example.com"
 service_desk_id = 1
 token_file = "~/.config/sd-ticket-escalator/token"
+# Only for local testing; require https:// by default.
+allow_insecure_http = false
 acting_account = "bot@example.com"
 included_reporters = []
 included_organizations = []
@@ -52,6 +54,8 @@ High = "High"
 
 [llm]
 enabled = false
+# Only for local testing; require https:// by default.
+allow_insecure_http = false
 # Configure only one of base_url or base_url_file.
 # base_url = "http://ollama.example:11434"
 # base_url_file = "~/.secrets/llm_url"
@@ -70,12 +74,20 @@ backend = "slack_webhook"
 
 [notifications.slack]
 # webhook_url = "https://hooks.slack.com/services/..."
+# Only for local testing; require https:// by default.
+allow_insecure_http = false
 
 [notifications.email]
 smtp_host = "localhost"
 smtp_port = 25
+# starttls (default), tls, or none (none only allowed for loopback hosts).
+tls_mode = "starttls"
+# username = "mailer"
+# password_file = "~/.secrets/smtp_password"
 # from_address = "sd-ticket-escalator@example.test"
 
 [runtime]
 timezone = "Europe/Berlin"
 state_file = "~/.local/state/sd-ticket-escalator/state.json"
+# Processed reminder events and inactive request records older than this are pruned.
+retention_days = 90

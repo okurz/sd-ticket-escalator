@@ -32,25 +32,39 @@ tidy: ## Format code and fix linting issues
 check-lock: ## Verify Cargo.lock is in sync with Cargo.toml
 	$(CARGO) metadata --locked --format-version 1 >/dev/null
 
+.PHONY: check-security
+check-security: ## Check dependencies for advisories, licenses, and banned crates
+	cargo deny check
+
 # aggregate targets
+
+.PHONY: check-doc
+check-doc: ## Check Rust documentation builds without warnings
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --locked --no-deps
+
+.PHONY: check-yaml
+check-yaml: ## Lint YAML assets
+	yamllint .github/workflows/*.yml .github/dependabot.yml .mergify.yml .pre-commit-config.yaml .yamllint.yml contrib/kubernetes/*.yaml
+
+.PHONY: check-actions
+check-actions: ## Lint GitHub Actions workflows
+	actionlint
+
+.PHONY: check-manifests
+check-manifests: ## Validate Kubernetes manifests against schemas
+	kubeconform -strict -ignore-missing-schemas -summary contrib/kubernetes/*.yaml
 
 .PHONY: checkstyle
 checkstyle: ## Run fast style and static analysis checks
-	@$(MAKE) -j check-fmt check-clippy check-lock
+	@$(MAKE) -j check-fmt check-clippy check-lock check-doc
 
-.PHONY: checkstyle-all
-checkstyle-all: ## Run all style and static analysis checks
-	@$(MAKE) checkstyle
+.PHONY: coverage
+coverage: ## Run tests with line coverage gate
+	$(CARGO) llvm-cov --locked --all-targets --fail-under-lines 90
 
 .PHONY: test
-test: ## Run all tests with style checks
-	@$(MAKE) -j test-unit checkstyle-all
-
-.PHONY: test-no-coverage
-test-no-coverage: test ## Run all tests and style checks (no coverage gate yet)
-
-.PHONY: test-with-coverage
-test-with-coverage: test ## Alias for test
+test: ## Run all tests with style, security, static checks
+	@$(MAKE) -j test-unit checkstyle check-security check-yaml check-actions check-manifests
 
 .PHONY: setup-hooks
 setup-hooks: ## Install pre-commit git hooks

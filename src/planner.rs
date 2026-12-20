@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
-use chrono_tz::Tz;
+use anyhow::{Context, Result, anyhow};
+use jiff::Timestamp;
+use jiff::civil::{Date, Weekday};
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use crate::classify::{Classification, classify};
@@ -16,6 +17,21 @@ use crate::sd::{
 };
 use crate::snooze::{active_snooze_until, automated_footer};
 use crate::state::State;
+
+#[derive(Debug)]
+pub struct PersistError(pub anyhow::Error);
+
+impl std::fmt::Display for PersistError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl std::error::Error for PersistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 pub const REMINDER_MARKER: &str = "[sd-ticket-escalator:reminder]";
 pub const LINKED_TICKET_MARKER: &str = "[sd-ticket-escalator:linked-ticket]";
@@ -33,6 +49,13 @@ pub enum EscalationAction {
         threshold_days: u32,
         addressee: String,
     },
+    CompleteLinkedTicket {
+        request_key: String,
+        linked_ticket_key: String,
+        age_days: u32,
+        threshold_days: u32,
+        addressee: String,
+    },
     ChatNudge {
         request_key: String,
         team: String,
@@ -46,6 +69,7 @@ impl EscalationAction {
         match self {
             Self::Reminder { .. } => "reminder comment",
             Self::LinkedTicket { .. } => "linked reminder ticket",
+            Self::CompleteLinkedTicket { .. } => "linked reminder ticket comment",
             Self::ChatNudge { .. } => "chat nudge",
         }
     }
@@ -54,6 +78,7 @@ impl EscalationAction {
         match self {
             Self::Reminder { request_key, .. }
             | Self::LinkedTicket { request_key, .. }
+            | Self::CompleteLinkedTicket { request_key, .. }
             | Self::ChatNudge { request_key, .. } => request_key,
         }
     }
@@ -74,7 +99,7 @@ pub struct RequestAssessment {
     pub reminder_sent: bool,
     pub linked_ticket_key: Option<String>,
     pub chat_nudge_sent: bool,
-    pub snoozed_until: Option<NaiveDate>,
+    pub snoozed_until: Option<Date>,
     pub llm_decision: Option<LlmDecisionRecord>,
     pub llm_suppressed: bool,
 }
@@ -185,8 +210,10 @@ pub fn assess_request(
     let linked_marker = marker_comment(comments, LINKED_TICKET_MARKER);
     let reminder_sent_ms = reminder_marker_ms.or(record.reminder_sent_at_ms);
     let linked_ticket_key = linked_marker
-        .and_then(|(_, key)| key)
+        .as_ref()
+        .and_then(|(_, key)| key.clone())
         .or(record.linked_ticket_key.clone());
+    let pending_linked = record.linked_ticket_pending && linked_marker.is_none();
     let chat_nudge_sent = record.chat_nudge_sent_at_ms.is_some();
 
     let llm_decision = if config.llm.enabled
@@ -249,6 +276,20 @@ pub fn assess_request(
     let quiet = config.escalation.is_quiet_date(today);
     let next_action = if quiet || snoozed_until.is_some() || llm_suppressed {
         None
+    } else if pending_linked {
+        let key = linked_ticket_key.as_deref().ok_or_else(|| {
+            anyhow!(
+                "linked ticket creation for {} was interrupted before its key was recorded; inspect Service Desk and clear linked_ticket_pending in state",
+                request.key
+            )
+        })?;
+        Some(EscalationAction::CompleteLinkedTicket {
+            request_key: request.key.clone(),
+            linked_ticket_key: key.to_owned(),
+            age_days,
+            threshold_days,
+            addressee: fallback_addressee(config, request),
+        })
     } else if classification_result.classification.needs_escalation() {
         if let Some(reminder_ms) = reminder_sent_ms {
             plan_after_reminder(
@@ -474,10 +515,23 @@ pub fn execute_action(
     action: &EscalationAction,
     now_ms: i64,
 ) -> Result<()> {
+    let mut noop = |_state: &State| Ok(());
+    execute_action_with_persist(api, notifier, state, action, now_ms, &mut noop)
+}
+
+pub fn execute_action_with_persist(
+    api: &dyn ServiceDeskApi,
+    notifier: &dyn Notifier,
+    state: &mut State,
+    action: &EscalationAction,
+    now_ms: i64,
+    persist: &mut dyn FnMut(&State) -> Result<()>,
+) -> Result<()> {
     match action {
         EscalationAction::Reminder { request_key, body } => {
             api.add_comment(request_key, body)?;
             state.record_mut(request_key).reminder_sent_at_ms = Some(now_ms);
+            persist_state(state, persist)?;
         }
         EscalationAction::LinkedTicket {
             request_key,
@@ -486,7 +540,15 @@ pub fn execute_action(
             threshold_days,
             addressee,
         } => {
+            let record = state.record_mut(request_key);
+            record.linked_ticket_pending = true;
+            record.linked_ticket_key = None;
+            record.linked_ticket_sent_at_ms = None;
+            persist_state(state, persist)?;
             let created = api.create_request(payload)?;
+            let record = state.record_mut(request_key);
+            record.linked_ticket_key = Some(created.issue_key.clone());
+            persist_state(state, persist)?;
             let body = linked_ticket_comment_body(
                 addressee,
                 request_key,
@@ -496,8 +558,30 @@ pub fn execute_action(
             );
             api.add_comment(request_key, &body)?;
             let record = state.record_mut(request_key);
-            record.linked_ticket_key = Some(created.issue_key);
+            record.linked_ticket_pending = false;
             record.linked_ticket_sent_at_ms = Some(now_ms);
+            persist_state(state, persist)?;
+        }
+        EscalationAction::CompleteLinkedTicket {
+            request_key,
+            linked_ticket_key,
+            age_days,
+            threshold_days,
+            addressee,
+        } => {
+            let body = linked_ticket_comment_body(
+                addressee,
+                request_key,
+                linked_ticket_key,
+                *age_days,
+                *threshold_days,
+            );
+            api.add_comment(request_key, &body)?;
+            let record = state.record_mut(request_key);
+            record.linked_ticket_pending = false;
+            record.linked_ticket_key = Some(linked_ticket_key.clone());
+            record.linked_ticket_sent_at_ms = Some(now_ms);
+            persist_state(state, persist)?;
         }
         EscalationAction::ChatNudge {
             request_key,
@@ -507,9 +591,14 @@ pub fn execute_action(
         } => {
             notifier.send(channel.as_deref(), message)?;
             state.record_mut(request_key).chat_nudge_sent_at_ms = Some(now_ms);
+            persist_state(state, persist)?;
         }
     }
     Ok(())
+}
+
+fn persist_state(state: &State, persist: &mut dyn FnMut(&State) -> Result<()>) -> Result<()> {
+    persist(state).map_err(|error| anyhow::Error::new(PersistError(error)))
 }
 
 pub fn effective_threshold_days(config: &EscalationConfig, request: &Request) -> u32 {
@@ -537,41 +626,35 @@ pub fn elapsed_days(
     if now_ms <= reference_ms {
         return Ok(0);
     }
-    let tz: Tz = timezone
-        .parse()
-        .with_context(|| format!("unknown timezone {timezone}"))?;
-    let reference = DateTime::<Utc>::from_timestamp_millis(reference_ms)
-        .context("invalid reference timestamp")?;
-    let now =
-        DateTime::<Utc>::from_timestamp_millis(now_ms).context("invalid current timestamp")?;
-    let reference_date = reference.with_timezone(&tz).date_naive();
-    let now_date = now.with_timezone(&tz).date_naive();
+    let tz = TimeZone::get(timezone).with_context(|| format!("unknown timezone {timezone}"))?;
+    let reference = Timestamp::from_millisecond(reference_ms)
+        .context("invalid reference timestamp")?
+        .to_zoned_datetime(tz.clone())
+        .date();
+    let now = Timestamp::from_millisecond(now_ms)
+        .context("invalid current timestamp")?
+        .to_zoned_datetime(tz)
+        .date();
     if !business_days {
-        return Ok((now_date - reference_date).num_days().max(0) as u32);
+        return Ok((now - reference).get_days().max(0) as u32);
     }
     let mut days = 0;
-    let mut date = reference_date;
-    while date < now_date {
-        if let Some(next) = date.succ_opt() {
-            date = next;
-            if !matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
-                && !quiet_periods.iter().any(|period| period.contains(date))
-            {
-                days += 1;
-            }
-        } else {
-            break;
+    let mut date = reference;
+    while date < now {
+        date = date.tomorrow().context("date overflow")?;
+        if !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
+            && !quiet_periods.iter().any(|period| period.contains(date))
+        {
+            days += 1;
         }
     }
     Ok(days)
 }
 
-fn local_date(ms: i64, timezone: &str) -> Result<chrono::NaiveDate> {
-    let tz: Tz = timezone
-        .parse()
-        .with_context(|| format!("unknown timezone {timezone}"))?;
-    let timestamp = DateTime::<Utc>::from_timestamp_millis(ms).context("invalid timestamp")?;
-    Ok(timestamp.with_timezone(&tz).date_naive())
+fn local_date(ms: i64, timezone: &str) -> Result<Date> {
+    let tz = TimeZone::get(timezone).with_context(|| format!("unknown timezone {timezone}"))?;
+    let timestamp = Timestamp::from_millisecond(ms).context("invalid timestamp")?;
+    Ok(timestamp.to_zoned_datetime(tz).date())
 }
 
 pub fn reminder_comment_body(
@@ -838,6 +921,7 @@ mod tests {
         fields: HashMap<String, Vec<RequestTypeField>>,
         added_comments: RefCell<Vec<(String, String)>>,
         created: RefCell<Vec<CreateRequestPayload>>,
+        fail_comment: std::cell::Cell<bool>,
     }
 
     impl MockApi {
@@ -848,6 +932,7 @@ mod tests {
                 fields: HashMap::new(),
                 added_comments: RefCell::new(Vec::new()),
                 created: RefCell::new(Vec::new()),
+                fail_comment: std::cell::Cell::new(false),
             }
         }
 
@@ -875,6 +960,9 @@ mod tests {
         }
 
         fn add_comment(&self, request_key: &str, body: &str) -> Result<()> {
+            if self.fail_comment.get() {
+                anyhow::bail!("comment failed");
+            }
             self.added_comments
                 .borrow_mut()
                 .push((request_key.to_owned(), body.to_owned()));
@@ -952,9 +1040,9 @@ mod tests {
     }
 
     fn ms(iso8601: &str) -> i64 {
-        DateTime::parse_from_str(iso8601, "%Y-%m-%dT%H:%M:%S%z")
+        Timestamp::strptime("%Y-%m-%dT%H:%M:%S%z", iso8601)
             .unwrap()
-            .timestamp_millis()
+            .as_millisecond()
     }
 
     fn user(name: &str) -> ApiUser {
@@ -1527,7 +1615,7 @@ mod tests {
             )],
         );
         let api = MockApi::new(vec![request("SD-1", created, "Medium", "Medium")], comments);
-        let until = chrono::NaiveDate::from_ymd_opt(2027, 1, 20).unwrap();
+        let until = Date::new(2027, 1, 20).unwrap();
         for now in [
             ms("2027-01-10T12:00:00+0000"),
             ms("2027-01-19T12:00:00+0000"),
@@ -1676,7 +1764,7 @@ mod tests {
         assert!(assessments[0].next_action.is_none());
         assert_eq!(
             assessments[0].snoozed_until,
-            chrono::NaiveDate::from_ymd_opt(2027, 1, 25)
+            Some(Date::new(2027, 1, 25).unwrap())
         );
         let after = plan_requests(
             &api,
@@ -1908,7 +1996,7 @@ mod tests {
             .push(crate::config::IgnoredRequest {
                 key: "SD-1".to_owned(),
                 reason: "outside team".to_owned(),
-                date: chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+                date: Date::new(2026, 12, 17).unwrap(),
             });
         let assessments = plan_requests(&api, &config, &State::default(), now).unwrap();
         assert_eq!(assessments.len(), 1);
@@ -2265,5 +2353,86 @@ mod tests {
         assert!(line.contains("state=never answered"));
         assert!(line.contains("next=none"));
         assert!(line.contains("teams=Email"));
+    }
+
+    #[test]
+    fn interrupted_linked_ticket_resumes_comment_without_duplicate_ticket() {
+        let config = config();
+        let created_ms = ms("2026-11-01T12:00:00+0000");
+        let now = ms("2026-11-20T12:00:00+0000");
+        let api = MockApi::new(
+            vec![request("SD-1", created_ms, "Medium", "Medium")],
+            HashMap::new(),
+        );
+        let notifier = MockNotifier::new();
+        let mut state = State::default();
+        let linked = EscalationAction::LinkedTicket {
+            request_key: "SD-1".to_owned(),
+            payload: CreateRequestPayload {
+                service_desk_id: "1".to_owned(),
+                request_type_id: "18".to_owned(),
+                request_field_values: BTreeMap::new(),
+            },
+            age_days: 10,
+            threshold_days: 3,
+            addressee: "Service Desk team: ".to_owned(),
+        };
+        api.fail_comment.set(true);
+        let mut persisted = Vec::new();
+        let mut persist = |state: &State| {
+            persisted.push(state.clone());
+            Ok(())
+        };
+        let error =
+            execute_action_with_persist(&api, &notifier, &mut state, &linked, now, &mut persist)
+                .unwrap_err();
+        assert!(error.to_string().contains("comment failed"));
+        assert_eq!(api.created.borrow().len(), 1);
+        assert_eq!(persisted.len(), 2);
+        let saved = persisted.last().unwrap();
+        assert!(saved.requests["SD-1"].linked_ticket_pending);
+        assert_eq!(
+            saved.requests["SD-1"].linked_ticket_key.as_deref(),
+            Some("SD-99")
+        );
+        let assessments = plan_requests(&api, &config, saved, now).unwrap();
+        let Some(EscalationAction::CompleteLinkedTicket {
+            request_key,
+            linked_ticket_key,
+            ..
+        }) = &assessments[0].next_action
+        else {
+            panic!("expected linked ticket comment completion");
+        };
+        assert_eq!(request_key, "SD-1");
+        assert_eq!(linked_ticket_key, "SD-99");
+        api.fail_comment.set(false);
+        let mut recovered = saved.clone();
+        execute_action(
+            &api,
+            &notifier,
+            &mut recovered,
+            &assessments[0].next_action.clone().unwrap(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(api.created.borrow().len(), 1);
+        assert!(!recovered.requests["SD-1"].linked_ticket_pending);
+        assert_eq!(
+            recovered.requests["SD-1"].linked_ticket_sent_at_ms,
+            Some(now)
+        );
+        assert_eq!(api.added_comments.borrow().len(), 1);
+        assert!(api.added_comments.borrow()[0].1.contains("SD-99"));
+    }
+
+    #[test]
+    fn pending_linked_ticket_without_key_requires_manual_recovery() {
+        let config = config();
+        let api = MockApi::new(vec![request("SD-1", 0, "Medium", "Medium")], HashMap::new());
+        let mut state = State::default();
+        state.record_mut("SD-1").linked_ticket_pending = true;
+        let error = plan_requests(&api, &config, &state, 10_000_000_000).unwrap_err();
+        assert!(error.to_string().contains("interrupted before its key"));
     }
 }

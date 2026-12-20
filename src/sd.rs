@@ -5,7 +5,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::security::redact_url;
+
 const REQUEST_PAGE_LIMIT: usize = 50;
+const MAX_PAGES: usize = 1000;
+const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct ApiUser {
@@ -32,9 +36,9 @@ impl ApiTimestamp {
         if let Some(millis) = self.epoch_millis {
             return Ok(millis);
         }
-        let parsed = chrono::DateTime::parse_from_str(&self.iso8601, "%Y-%m-%dT%H:%M:%S%z")
+        let parsed = jiff::Timestamp::strptime("%Y-%m-%dT%H:%M:%S%z", &self.iso8601)
             .with_context(|| format!("parsing API timestamp {}", self.iso8601))?;
-        Ok(parsed.timestamp_millis())
+        Ok(parsed.as_millisecond())
     }
 }
 
@@ -188,8 +192,17 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new(token: String) -> Self {
+        Self::with_insecure_http(token, false)
+    }
+
+    pub fn with_insecure_http(token: String, allow_insecure_http: bool) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .timeout_recv_body(Some(Duration::from_secs(15)))
+            .max_redirects(0)
+            .https_only(!allow_insecure_http)
             .build();
         Self {
             agent: config.into(),
@@ -204,31 +217,39 @@ impl UreqTransport {
 
 impl Transport for UreqTransport {
     fn get_json(&self, url: &str) -> Result<Value> {
+        let redacted = redact_url(url);
         let mut response = self
             .agent
             .get(url)
             .header("Authorization", &self.authorization())
             .header("Accept", "application/json")
             .call()
-            .with_context(|| format!("GET {url}"))?;
-        response
+            .with_context(|| format!("GET {redacted}"))?;
+        let bytes = response
             .body_mut()
-            .read_json()
-            .with_context(|| format!("reading JSON from {url}"))
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .with_context(|| format!("reading JSON from {redacted}"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {redacted}"))
     }
 
     fn post_json(&self, url: &str, body: &Value) -> Result<Value> {
+        let redacted = redact_url(url);
         let mut response = self
             .agent
             .post(url)
             .header("Authorization", &self.authorization())
             .header("Accept", "application/json")
             .send_json(body)
-            .with_context(|| format!("POST {url}"))?;
-        response
+            .with_context(|| format!("POST {redacted}"))?;
+        let bytes = response
             .body_mut()
-            .read_json()
-            .with_context(|| format!("reading JSON from {url}"))
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .with_context(|| format!("reading JSON from {redacted}"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing JSON from {redacted}"))
     }
 }
 
@@ -247,80 +268,112 @@ impl<T> HttpServiceDeskClient<T> {
         }
     }
 
-    fn request_url(&self, request_key: &str, suffix: &str) -> String {
-        format!(
-            "{}/rest/servicedeskapi/request/{request_key}{suffix}",
-            self.base_url
-        )
+    fn request_url(&self, request_key: &str, suffix: &str) -> Result<String> {
+        validate_request_key(request_key)?;
+        Ok(format!(
+            "{}/rest/servicedeskapi/request/{}{suffix}",
+            self.base_url,
+            encode_path_segment(request_key)
+        ))
     }
+}
+
+fn validate_request_key(request_key: &str) -> Result<()> {
+    let valid = request_key.strip_prefix("SD-").is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    if !valid {
+        bail!("invalid request key {request_key:?}");
+    }
+    Ok(())
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut encoded = String::new();
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 impl<T: Transport> ServiceDeskApi for HttpServiceDeskClient<T> {
     fn list_requests(&self) -> Result<Vec<Request>> {
         let mut start = 0;
         let mut requests = Vec::new();
-        loop {
+        for _ in 0..MAX_PAGES {
             let url = format!(
                 "{}/rest/servicedeskapi/request?requestOwnership=ALL_REQUESTS&limit={REQUEST_PAGE_LIMIT}&start={start}",
                 self.base_url
             );
+            let redacted = redact_url(&url);
             let page: Page<Request> = serde_json::from_value(
                 self.transport
                     .get_json(&url)
-                    .with_context(|| format!("listing requests at {url}"))?,
+                    .with_context(|| format!("listing requests at {redacted}"))?,
             )
             .context("parsing request page")?;
             let count = page.values.len();
             requests.extend(page.values);
             if page.is_last_page || count == 0 {
-                break;
+                return Ok(requests);
             }
             start += count;
         }
-        Ok(requests)
+        bail!("listing requests exceeded {MAX_PAGES} pages")
     }
 
     fn list_comments(&self, request_key: &str) -> Result<Vec<Comment>> {
         let mut start = 0;
         let mut comments = Vec::new();
-        loop {
+        for _ in 0..MAX_PAGES {
             let url = format!(
                 "{}?limit={REQUEST_PAGE_LIMIT}&start={start}",
-                self.request_url(request_key, "/comment")
+                self.request_url(request_key, "/comment")?
             );
+            let redacted = redact_url(&url);
             let page: Page<Comment> = serde_json::from_value(
                 self.transport
                     .get_json(&url)
-                    .with_context(|| format!("listing comments at {url}"))?,
+                    .with_context(|| format!("listing comments at {redacted}"))?,
             )
             .context("parsing comment page")?;
             let count = page.values.len();
             comments.extend(page.values);
             if page.is_last_page || count == 0 {
-                break;
+                comments.sort_by_key(|comment| comment.created.millis().unwrap_or_default());
+                return Ok(comments);
             }
             start += count;
         }
-        comments.sort_by_key(|comment| comment.created.millis().unwrap_or_default());
-        Ok(comments)
+        bail!("listing comments for {request_key} exceeded {MAX_PAGES} pages")
     }
 
     fn get_request_type_fields(&self, request_type_id: &str) -> Result<Vec<RequestTypeField>> {
+        if request_type_id.trim().is_empty() {
+            bail!("request type id is empty");
+        }
         let url = format!(
-            "{}/rest/servicedeskapi/servicedesk/{}/requesttype/{request_type_id}/field",
-            self.base_url, self.service_desk_id
+            "{}/rest/servicedeskapi/servicedesk/{}/requesttype/{}/field",
+            self.base_url,
+            self.service_desk_id,
+            encode_path_segment(request_type_id)
         );
+        let redacted = redact_url(&url);
         let response: RequestTypeFieldsResponse = serde_json::from_value(
             self.transport
                 .get_json(&url)
-                .with_context(|| format!("fetching request type fields at {url}"))?,
+                .with_context(|| format!("fetching request type fields at {redacted}"))?,
         )
         .context("parsing request type fields")?;
         Ok(response.request_type_fields)
     }
 
     fn add_comment(&self, request_key: &str, body: &str) -> Result<()> {
-        let url = self.request_url(request_key, "/comment");
+        let url = self.request_url(request_key, "/comment")?;
         let payload = json!({"body": body, "public": true});
         self.transport
             .post_json(&url, &payload)
@@ -331,10 +384,11 @@ impl<T: Transport> ServiceDeskApi for HttpServiceDeskClient<T> {
     fn create_request(&self, payload: &CreateRequestPayload) -> Result<CreatedRequest> {
         let url = format!("{}/rest/servicedeskapi/request", self.base_url);
         let value = serde_json::to_value(payload).context("serializing request payload")?;
+        let redacted = redact_url(&url);
         let created: CreatedRequest = serde_json::from_value(
             self.transport
                 .post_json(&url, &value)
-                .with_context(|| format!("creating request at {url}"))?,
+                .with_context(|| format!("creating request at {redacted}"))?,
         )
         .context("parsing created request response")?;
         if created.issue_key.is_empty() {
@@ -555,5 +609,40 @@ mod tests {
             iso8601: "not-a-date".to_owned(),
         };
         assert!(bad.millis().is_err());
+    }
+
+    struct RepeatingTransport;
+
+    impl Transport for RepeatingTransport {
+        fn get_json(&self, _url: &str) -> Result<Value> {
+            Ok(json!({
+                "values": [{"id": "1", "public": true, "body": "x"}],
+                "isLastPage": false
+            }))
+        }
+
+        fn post_json(&self, _url: &str, _body: &Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn list_requests_rejects_endless_pagination() {
+        let client = HttpServiceDeskClient::new("https://sd.example", 1, RepeatingTransport);
+        assert!(client.list_requests().is_err());
+    }
+
+    #[test]
+    fn request_keys_are_validated_and_path_segments_encoded() {
+        let transport = MockTransport::new(vec![json!({"requestTypeFields": []})]);
+        let client = HttpServiceDeskClient::new("https://sd.example", 1, transport);
+        assert!(client.list_comments("../admin").is_err());
+        assert!(client.list_comments("SD-1/../admin").is_err());
+        client.get_request_type_fields("18/x").unwrap();
+        assert!(
+            client.transport.requests.borrow()[0]
+                .0
+                .ends_with("/requesttype/18%2Fx/field")
+        );
     }
 }

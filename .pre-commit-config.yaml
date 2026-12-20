@@ -1,10 +1,11 @@
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.5.0
+    rev: v5.0.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
       - id: check-yaml
+        args: [--allow-multiple-documents]
       - id: check-added-large-files
   - repo: local
     hooks:
@@ -20,6 +21,21 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+      - id: yamllint
+        name: yamllint
+        entry: yamllint
+        language: system
+        files: '\.ya?ml$'
+      - id: actionlint
+        name: actionlint
+        entry: actionlint
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$
+      - id: kubeconform
+        name: kubeconform
+        entry: kubeconform -strict -ignore-missing-schemas -summary
+        language: system
+        files: ^contrib/kubernetes/.*\.yaml$
       - id: gitlint
         name: gitlint
         entry: gitlint
