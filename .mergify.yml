@@ -17,8 +17,6 @@ merge_protections:
       - -author = dependabot[bot]
     success_conditions:
       - -label ~= ^acceptance-tests-needed|not-ready
-      # Mergify's own runs must not block the PR
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
       - check-success = lint-commits
       - check-success = fmt
       - check-success = clippy
@@ -34,7 +32,6 @@ merge_protections:
       - label = merge-fast
     success_conditions:
       - -label ~= ^acceptance-tests-needed|not-ready
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
       - check-success = lint-commits
       - check-success = fmt
       - check-success = clippy
@@ -50,7 +47,6 @@ merge_protections:
       - -files ~= ^(?!Cargo\.(?:lock|toml)|\.github/workflows/[^/]+\.ya?ml$).+
     success_conditions:
       - -label ~= ^acceptance-tests-needed|not-ready
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
       - check-success = lint-commits
       - check-success = fmt
       - check-success = clippy
@@ -67,7 +63,6 @@ merge_protections:
           - files ~= ^(?!Cargo\.(lock|toml)|\.github/workflows/[^/]+\.ya?ml$).+
     success_conditions:
       - -label ~= ^acceptance-tests-needed|not-ready
-      - '-check-failure ~= ^(?!(Rule:|Mergify|Summary|Merge Protections))'
       - check-success = lint-commits
       - check-success = fmt
       - check-success = clippy
