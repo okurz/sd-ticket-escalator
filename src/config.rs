@@ -336,7 +336,33 @@ pub enum NotificationBackend {
 #[serde(default, deny_unknown_fields)]
 pub struct SlackConfig {
     pub webhook_url: Option<String>,
+    pub webhook_url_file: Option<PathBuf>,
     pub allow_insecure_http: bool,
+}
+
+impl SlackConfig {
+    pub fn resolve_webhook_url(&self) -> Result<Option<String>> {
+        if self.webhook_url.is_some() && self.webhook_url_file.is_some() {
+            return Err(anyhow!(
+                "configure only one of notifications.slack.webhook_url and notifications.slack.webhook_url_file"
+            ));
+        }
+        let url = if let Some(url) = &self.webhook_url {
+            let url = url.trim();
+            if url.is_empty() {
+                return Err(anyhow!("notifications.slack.webhook_url is empty"));
+            }
+            url.to_owned()
+        } else if let Some(path) = &self.webhook_url_file {
+            let path = expand_tilde(path)?;
+            crate::security::read_secret_file(&path, "Slack webhook URL file")?
+        } else {
+            return Ok(None);
+        };
+        validate_http_url(&url, self.allow_insecure_http)
+            .context("invalid notifications.slack.webhook_url")?;
+        Ok(Some(url))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -436,6 +462,13 @@ impl Config {
         .context("invalid service_desk.base_url")?;
         match self.notifications.backend {
             NotificationBackend::SlackWebhook => {
+                if self.notifications.slack.webhook_url.is_some()
+                    && self.notifications.slack.webhook_url_file.is_some()
+                {
+                    return Err(anyhow!(
+                        "configure only one of notifications.slack.webhook_url and notifications.slack.webhook_url_file"
+                    ));
+                }
                 if let Some(url) = &self.notifications.slack.webhook_url {
                     validate_http_url(url, self.notifications.slack.allow_insecure_http)
                         .context("invalid notifications.slack.webhook_url")?;
@@ -712,6 +745,47 @@ mod tests {
         config.llm.base_url = "https://llm.example".to_owned();
         config.llm.base_url_file = Some(url_file);
         assert!(config.llm.resolve_base_url().is_err());
+    }
+
+    #[test]
+    fn slack_webhook_url_can_come_from_secret_file() {
+        let dir = tempdir().unwrap();
+        let url_file = dir.path().join("slack_webhook_url");
+        fs::write(&url_file, "https://hooks.example/services/secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&url_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut config = Config::default();
+        config.notifications.slack.webhook_url_file = Some(url_file.clone());
+        config.validate().unwrap();
+        assert_eq!(
+            config
+                .notifications
+                .slack
+                .resolve_webhook_url()
+                .unwrap()
+                .as_deref(),
+            Some("https://hooks.example/services/secret")
+        );
+        config.notifications.slack.webhook_url_file = Some(dir.path().join("missing"));
+        assert!(config.notifications.slack.resolve_webhook_url().is_err());
+        config.notifications.slack.webhook_url_file = Some(url_file.clone());
+        config.notifications.slack.webhook_url =
+            Some("https://hooks.example/services/other".to_owned());
+        assert!(config.validate().is_err());
+        assert!(config.notifications.slack.resolve_webhook_url().is_err());
+        config.notifications.slack.webhook_url = None;
+        config.notifications.slack.allow_insecure_http = false;
+        fs::write(&url_file, "http://hooks.example/services/secret\n").unwrap();
+        assert!(config.notifications.slack.resolve_webhook_url().is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&url_file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(config.notifications.slack.resolve_webhook_url().is_err());
     }
 
     #[test]

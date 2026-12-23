@@ -74,7 +74,9 @@ backend = "slack_webhook"
 # default = "https://hooks.slack.com/services/..."
 
 [notifications.slack]
+# Configure only one of webhook_url or webhook_url_file.
 # webhook_url = "https://hooks.slack.com/services/..."
+# webhook_url_file = "~/.secrets/slack_webhook_url"
 # Only for local testing; require https:// by default.
 allow_insecure_http = false
 

@@ -119,7 +119,7 @@ impl Notifier for EmailNotifier {
 pub fn build_notifier(config: &NotificationsConfig) -> Result<Box<dyn Notifier>> {
     match config.backend {
         NotificationBackend::SlackWebhook => Ok(Box::new(SlackWebhookNotifier::new(
-            config.slack.webhook_url.clone(),
+            config.slack.resolve_webhook_url()?,
             config.slack.allow_insecure_http,
         ))),
         NotificationBackend::Email => {
@@ -221,6 +221,23 @@ mod tests {
         let config = Config::default();
         let notifier = build_notifier(&config.notifications).unwrap();
         assert!(notifier.send(None, "hello").is_err());
+    }
+
+    #[test]
+    fn slack_backend_loads_webhook_url_from_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let url_file = dir.path().join("slack_webhook_url");
+        std::fs::write(&url_file, "https://hooks.example/services/secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&url_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut config = Config::default();
+        config.notifications.slack.webhook_url_file = Some(url_file);
+        assert!(build_notifier(&config.notifications).is_ok());
+        config.notifications.slack.webhook_url_file = Some(dir.path().join("missing"));
+        assert!(build_notifier(&config.notifications).is_err());
     }
 
     #[test]

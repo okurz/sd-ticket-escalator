@@ -138,7 +138,9 @@ compute decisions, while only live `run` saves the cache.
 
 - `slack_webhook`: POST JSON `{"text": ...}` to a Slack incoming webhook or
   Workflow Builder webhook URL (per-team URL in `team_channels`, fallback
-  `slack.webhook_url`).
+  `slack.webhook_url` or `slack.webhook_url_file`, configure only one of the
+  two). `webhook_url_file` reads the URL from a mode-checked secret file
+  (`0600`, or `0440` for projected mounts) instead of storing it in config.
 - `email`: send email through SMTP to a Slack channel email address (per-team
   recipient in `team_channels`; configure `smtp_host`, `smtp_port` and
   `from_address`). `tls_mode` defaults to `starttls`; `tls` uses implicit TLS.
@@ -168,8 +170,9 @@ All keys default as shown in `config.example.toml`:
   `timeout_seconds` (`20`), `max_comments` (`20`), `max_body_chars` (`4000`),
   `force_substantive_requests` (`[]`).
 - `[notifications]`: `backend` (`slack_webhook` or `email`), `team_channels`
-  map with optional `default`, `[notifications.slack]` `webhook_url` and
-  `allow_insecure_http`, `[notifications.email]` `smtp_host` (`localhost`),
+  map with optional `default`, `[notifications.slack]` `webhook_url` or
+  `webhook_url_file` and `allow_insecure_http`, `[notifications.email]`
+  `smtp_host` (`localhost`),
   `smtp_port` (`25`), `from_address`, `username` + `password_file`,
   `tls_mode` (`starttls`, `tls`, or loopback-only `none`).
 - `[runtime]`: `timezone` (`Europe/Berlin`), `state_file`
