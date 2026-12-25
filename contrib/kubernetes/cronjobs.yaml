@@ -68,6 +68,12 @@ spec:
                       items:
                         - key: token
                           path: token
+                  - secret:
+                      name: sd-ticket-escalator-slack-webhook
+                      optional: true
+                      items:
+                        - key: webhook_url
+                          path: slack_webhook_url
             - name: state
               persistentVolumeClaim:
                 claimName: sd-ticket-escalator-state

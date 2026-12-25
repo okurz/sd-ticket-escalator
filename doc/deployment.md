@@ -9,6 +9,8 @@ systemd user timers or manually.
   `--config` or `SD_TICKET_ESCALATOR_CONFIG`)
 - Token file: `~/.config/sd-ticket-escalator/token` by default, mode `600`,
   read-only access for the service user
+- Slack webhook URL file (when configured): path from
+  `notifications.slack.webhook_url_file`, mode `600` or group-readable `0440`
 - State: `~/.local/state/sd-ticket-escalator/state.json`, written with mode
   `600`
 
@@ -248,8 +250,11 @@ Deploy the CronJobs to a Kubernetes cluster and namespace with at least
 Manifests live in `contrib/kubernetes/` without a Namespace object; create the
 namespace in your cluster first. The ConfigMap is mounted at
 `/etc/sd-ticket-escalator/config.toml`, the token Secret at
-`/etc/sd-ticket-escalator/token`, and the 100Mi PVC at
-`/var/lib/sd-ticket-escalator`. Keep `live = false` in the ConfigMap until live
+`/etc/sd-ticket-escalator/token`, the optional Slack webhook Secret key at
+`/etc/sd-ticket-escalator/slack_webhook_url`, and the 100Mi PVC at
+`/var/lib/sd-ticket-escalator`. Set
+`notifications.slack.webhook_url_file = "/etc/sd-ticket-escalator/slack_webhook_url"`
+when using the Slack backend. Keep `live = false` in the ConfigMap until live
 Service Desk writes are explicitly approved.
 
 1. Update `contrib/kubernetes/configmap.yaml` with the real Service Desk and
@@ -266,9 +271,19 @@ Service Desk writes are explicitly approved.
 
    Use the token file configured in `service_desk.token_file`. Refresh this Secret
    whenever the configured token file changes; a stale token fails with HTTP
-   401. When the GHCR package is private, create an image pull secret
-   `ghcr-pull` and attach it to the namespace default ServiceAccount or the
-   CronJob pod specs.
+   401. Create the optional Slack webhook Secret from a local mode-`600` file
+   when using `notifications.slack.webhook_url_file`:
+
+   ```sh
+   WEBHOOK_FILE="$HOME/.secrets/slack_webhook_url"
+   kubectl --kubeconfig "$KC" -n sd-ticket-escalator create secret generic \
+     sd-ticket-escalator-slack-webhook \
+     --from-file=webhook_url="$WEBHOOK_FILE" \
+     --dry-run=client -o yaml | kubectl --kubeconfig "$KC" -n sd-ticket-escalator apply -f -
+   ```
+
+   When the GHCR package is private, create an image pull secret `ghcr-pull` and
+   attach it to the namespace default ServiceAccount or the CronJob pod specs.
 
 3. Set the pinned image tag in `contrib/kubernetes/kustomization.yaml` and
    `storageClassName` in `contrib/kubernetes/pvc.yaml` (or use a temporary

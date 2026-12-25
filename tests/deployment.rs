@@ -56,6 +56,9 @@ fn kubernetes_cronjobs_use_schedules_timezone_and_forbid_concurrency() {
     assert!(cronjobs.contains("claimName: sd-ticket-escalator-state"));
     assert!(cronjobs.contains("name: sd-ticket-escalator-secrets"));
     assert!(cronjobs.contains("name: sd-ticket-escalator-config"));
+    assert!(cronjobs.contains("name: sd-ticket-escalator-slack-webhook"));
+    assert!(cronjobs.contains("path: slack_webhook_url"));
+    assert!(cronjobs.contains("optional: true"));
 }
 
 #[test]
@@ -67,6 +70,9 @@ fn kubernetes_pvc_and_secret_template_are_safe_defaults() {
     let secret = asset("contrib/kubernetes/secret-template.yaml");
     assert!(secret.contains("token: REPLACE_ME"));
     assert!(!secret.contains("token: REPLACE_ME\n  token:"));
+    let slack_secret = asset("contrib/kubernetes/slack-webhook-secret-template.yaml");
+    assert!(slack_secret.contains("name: sd-ticket-escalator-slack-webhook"));
+    assert!(slack_secret.contains("webhook_url: REPLACE_ME"));
 }
 
 #[test]
@@ -76,6 +82,7 @@ fn kubernetes_kustomization_applies_only_runtime_resources() {
     assert!(kustomization.contains("- pvc.yaml"));
     assert!(kustomization.contains("- cronjobs.yaml"));
     assert!(!kustomization.contains("secret-template.yaml"));
+    assert!(!kustomization.contains("slack-webhook-secret-template.yaml"));
     assert!(!kustomization.contains("kind: Namespace"));
     assert!(kustomization.contains("newTag: sha-REPLACE_ME"));
 }
@@ -86,6 +93,8 @@ fn deployment_documentation_covers_rancher_rollout_and_rollback() {
     assert!(documentation.contains("contrib/kubernetes"));
     assert!(documentation.contains("--kubeconfig"));
     assert!(documentation.contains("sd-ticket-escalator-secrets"));
+    assert!(documentation.contains("sd-ticket-escalator-slack-webhook"));
+    assert!(documentation.contains("webhook_url_file"));
     assert!(documentation.contains("ghcr.io/okurz/sd-ticket-escalator"));
     assert!(documentation.contains("kubectl"));
     assert!(documentation.contains("rollback") || documentation.contains("Rollback"));
