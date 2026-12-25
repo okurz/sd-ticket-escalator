@@ -10,6 +10,7 @@ fn asset(relative: &str) -> String {
 fn containerfile_builds_release_binary_and_runs_non_root() {
     let containerfile = asset("Containerfile");
     assert!(containerfile.contains("cargo build --locked --release"));
+    assert!(containerfile.contains("find src -type f -exec touch {} +"));
     assert!(containerfile.contains("COPY --from=builder /src/target/release/sd-ticket-escalator"));
     assert!(containerfile.contains("USER 65532:65532"));
 }
